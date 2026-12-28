@@ -1,0 +1,435 @@
+namespace otel_viewer
+
+const TEST_JSON_PAYLOAD: str = r#"{
+  "resourceSpans": [{
+    "resource": {
+      "attributes": [
+        {"key": "service.name", "value": {"stringValue": "checkout-service"}},
+        {"key": "deployment.environment", "value": {"stringValue": "prod"}}
+      ]
+    },
+    "scopeSpans": [{
+      "scope": {"name": "my-tracer"},
+      "spans": [
+        {
+          "traceId": "AQIDBAUGBwgJCgsMDQ4PEA==",
+          "spanId": "oaKjpKWmp6g=",
+          "name": "GET /checkout",
+          "kind": "SPAN_KIND_SERVER",
+          "startTimeUnixNano": "1700000000000000000",
+          "endTimeUnixNano": "1700000000123456789",
+          "status": {"code": "STATUS_CODE_OK"},
+          "attributes": [
+            {"key": "http.method", "value": {"stringValue": "GET"}},
+            {"key": "count", "value": {"intValue": "42"}},
+            {"key": "ok", "value": {"boolValue": true}},
+            {"key": "ratio", "value": {"doubleValue": 1.5}},
+            {"key": "tags", "value": {"arrayValue": {"values": [{"stringValue": "a"}, {"intValue": "2"}]}}},
+            {"key": "meta", "value": {"kvlistValue": {"values": [{"key": "region", "value": {"stringValue": "eu"}}]}}}
+          ],
+          "events": [
+            {
+              "name": "cache.hit",
+              "timeUnixNano": "1700000000005000000",
+              "attributes": [{"key": "key", "value": {"stringValue": "cart"}}]
+            }
+          ]
+        },
+        {
+          "traceId": "AQIDBAUGBwgJCgsMDQ4PEA==",
+          "spanId": "sbKztLW2t7g=",
+          "parentSpanId": "oaKjpKWmp6g=",
+          "name": "db.query",
+          "kind": 3,
+          "startTimeUnixNano": "1700000000010000000",
+          "endTimeUnixNano": "1700000000060000000",
+          "status": {"code": "STATUS_CODE_ERROR", "message": "boom"},
+          "attributes": [{"key": "neg", "value": {"intValue": "-7"}}]
+        }
+      ]
+    }]
+  }]
+}"#
+
+fn find_attr(attrs: [Attr], key: str) -> str {
+    for a in attrs {
+        if a.key == key {
+            return a.value.clone()
+        }
+    }
+    "<missing>"
+}
+
+test "parse OTLP JSON spans" {
+    let spans = parse_otlp_json(std.bytes.of_str(TEST_JSON_PAYLOAD))?
+    assert spans.len() == 2
+    let s0 = spans[0]
+    assert s0.trace_id == "0102030405060708090a0b0c0d0e0f10"
+    assert s0.span_id == "a1a2a3a4a5a6a7a8"
+    assert s0.parent_span_id == ""
+    assert s0.name == "GET /checkout"
+    assert s0.kind == 2
+    assert s0.service_name == "checkout-service"
+    assert s0.scope_name == "my-tracer"
+    assert s0.start_unix_nano == 1700000000000000000
+    assert s0.end_unix_nano == 1700000000123456789
+    assert s0.duration_ns == 123456789
+    assert s0.status_code == 1
+    assert find_attr(s0.attributes, "http.method") == "GET"
+    assert find_attr(s0.attributes, "count") == "42"
+    assert find_attr(s0.attributes, "ok") == "true"
+    assert find_attr(s0.attributes, "ratio") == "1.5"
+    assert find_attr(s0.attributes, "tags") == "[a, 2]"
+    assert find_attr(s0.attributes, "meta") == "{region=eu}"
+    assert s0.events.len() == 1
+    assert s0.events[0].name == "cache.hit"
+    assert find_attr(s0.events[0].attributes, "key") == "cart"
+
+    let s1 = spans[1]
+    assert s1.span_id == "b1b2b3b4b5b6b7b8"
+    assert s1.parent_span_id == "a1a2a3a4a5a6a7a8"
+    assert s1.kind == 3
+    assert s1.status_code == 2
+    assert s1.status_message == "boom"
+    assert s1.duration_ns == 50000000
+    assert find_attr(s1.attributes, "neg") == "-7"
+}
+
+fn tp_varint(mut b: std.bytes.Bytes, start_v: u64) {
+    let v = start_v
+    while v >= 128 {
+        b.push_byte(((v & 127) | 128).to_u8())
+        v = v >> 7
+    }
+    b.push_byte(v.to_u8())
+}
+
+fn tp_tag(mut b: std.bytes.Bytes, field: u64, wire: u64) {
+    tp_varint(mut b, (field << 3) | wire)
+}
+
+fn tp_len_field(mut b: std.bytes.Bytes, field: u64, payload: [u8]) {
+    tp_tag(mut b, field, 2)
+    tp_varint(mut b, payload.len())
+    b.push_bytes(payload)
+}
+
+fn tp_str_field(mut b: std.bytes.Bytes, field: u64, s: str) {
+    tp_len_field(mut b, field, std.bytes.of_str(s))
+}
+
+fn tp_kv_str(key: str, val: str) -> Vec<u8> {
+    let kv = std.bytes.Bytes.new()
+    tp_str_field(mut kv, 1, key)
+    let av = std.bytes.Bytes.new()
+    tp_str_field(mut av, 1, val)
+    tp_len_field(mut kv, 2, av.view_of())
+    std.bytes.Bytes.into_vec(move kv)
+}
+
+fn build_test_protobuf_request() -> Vec<u8> {
+    let tid = std.bytes.of_str("0102030405060708090a0b0c0d0e0f10")
+    let trace_id = tid.view_of()
+    // decode hex trace_id into 16 raw bytes via helper
+    let tid_bytes = std.enc.hex_decode_vec("0102030405060708090a0b0c0d0e0f10") ?? []
+    let s1_bytes = std.enc.hex_decode_vec("a1a2a3a4a5a6a7a8") ?? []
+    let s2_bytes = std.enc.hex_decode_vec("b1b2b3b4b5b6b7b8") ?? []
+    let _ = trace_id
+
+    // span 1
+    let sp1 = std.bytes.Bytes.new()
+    tp_len_field(mut sp1, 1, tid_bytes)
+    tp_len_field(mut sp1, 2, s1_bytes)
+    tp_str_field(mut sp1, 5, "GET /checkout")
+    tp_tag(mut sp1, 6, 0)
+    tp_varint(mut sp1, 2)
+    tp_tag(mut sp1, 7, 1)
+    sp1.push_u64_le(1700000000000000000)
+    tp_tag(mut sp1, 8, 1)
+    sp1.push_u64_le(1700000000123456789)
+    let kv1 = tp_kv_str("http.method", "GET")
+    tp_len_field(mut sp1, 9, kv1)
+    let neg_av = std.bytes.Bytes.new()
+    tp_tag(mut neg_av, 3, 0)
+    tp_varint(mut neg_av, (-7i64).to_u64())
+    let neg_kv = std.bytes.Bytes.new()
+    tp_str_field(mut neg_kv, 1, "neg")
+    tp_len_field(mut neg_kv, 2, neg_av.view_of())
+    tp_len_field(mut sp1, 9, neg_kv.view_of())
+    // double attribute
+    let dbl_av = std.bytes.Bytes.new()
+    tp_tag(mut dbl_av, 4, 1)
+    dbl_av.push_u64_le(std.f64.to_bits(2.5))
+    let dbl_kv = std.bytes.Bytes.new()
+    tp_str_field(mut dbl_kv, 1, "pi")
+    tp_len_field(mut dbl_kv, 2, dbl_av.view_of())
+    tp_len_field(mut sp1, 9, dbl_kv.view_of())
+    // event
+    let ev = std.bytes.Bytes.new()
+    tp_tag(mut ev, 1, 1)
+    ev.push_u64_le(1700000000005000000)
+    tp_str_field(mut ev, 2, "cache.hit")
+    tp_len_field(mut sp1, 11, ev.view_of())
+    // status
+    let st = std.bytes.Bytes.new()
+    tp_str_field(mut st, 2, "all good")
+    tp_tag(mut st, 3, 0)
+    tp_varint(mut st, 1)
+    tp_len_field(mut sp1, 15, st.view_of())
+    // unknown fields to skip
+    tp_len_field(mut sp1, 99, b"ignore me")
+    tp_tag(mut sp1, 98, 0)
+    tp_varint(mut sp1, 12345)
+
+    // span 2
+    let sp2 = std.bytes.Bytes.new()
+    tp_len_field(mut sp2, 1, tid_bytes)
+    tp_len_field(mut sp2, 2, s2_bytes)
+    tp_len_field(mut sp2, 4, s1_bytes)
+    tp_str_field(mut sp2, 5, "db.query")
+    tp_tag(mut sp2, 6, 0)
+    tp_varint(mut sp2, 3)
+    tp_tag(mut sp2, 7, 1)
+    sp2.push_u64_le(1700000000010000000)
+    tp_tag(mut sp2, 8, 1)
+    sp2.push_u64_le(1700000000060000000)
+
+    // scope_spans with spans BEFORE scope field to test field-order independence
+    let scope_msg = std.bytes.Bytes.new()
+    tp_str_field(mut scope_msg, 1, "pb-tracer")
+    let ss = std.bytes.Bytes.new()
+    tp_len_field(mut ss, 2, sp1.view_of())
+    tp_len_field(mut ss, 2, sp2.view_of())
+    tp_len_field(mut ss, 1, scope_msg.view_of())
+
+    // resource
+    let resource = std.bytes.Bytes.new()
+    let skv = tp_kv_str("service.name", "pb-service")
+    tp_len_field(mut resource, 1, skv)
+
+    let rs = std.bytes.Bytes.new()
+    tp_len_field(mut rs, 2, ss.view_of())
+    tp_len_field(mut rs, 1, resource.view_of())
+
+    let req = std.bytes.Bytes.new()
+    tp_len_field(mut req, 1, rs.view_of())
+    std.bytes.Bytes.into_vec(move req)
+}
+
+test "parse OTLP protobuf spans" {
+    let body = build_test_protobuf_request()
+    let spans = parse_otlp_protobuf(body)?
+    assert spans.len() == 2
+    let s0 = spans[0]
+    assert s0.trace_id == "0102030405060708090a0b0c0d0e0f10"
+    assert s0.span_id == "a1a2a3a4a5a6a7a8"
+    assert s0.name == "GET /checkout"
+    assert s0.kind == 2
+    assert s0.service_name == "pb-service"
+    assert s0.scope_name == "pb-tracer"
+    assert s0.duration_ns == 123456789
+    assert s0.status_code == 1
+    assert s0.status_message == "all good"
+    assert find_attr(s0.attributes, "http.method") == "GET"
+    assert find_attr(s0.attributes, "neg") == "-7"
+    assert find_attr(s0.attributes, "pi") == "2.5"
+    assert s0.events.len() == 1
+    assert s0.events[0].name == "cache.hit"
+    assert s0.events[0].time_unix_nano == 1700000000005000000
+
+    let s1 = spans[1]
+    assert s1.parent_span_id == "a1a2a3a4a5a6a7a8"
+    assert s1.kind == 3
+    assert s1.duration_ns == 50000000
+}
+
+test "protobuf parser rejects truncated input" {
+    let r = try parse_otlp_protobuf(b"\x0a\x05abc")
+    assert r.is_err()
+}
+
+test "store encodes JSON safely and clears" {
+    let store = Store.new()
+    let spans = parse_otlp_json(std.bytes.of_str(TEST_JSON_PAYLOAD))?
+    store.add_all(spans)
+    assert store.spans.len() == 2
+    assert store.spans[0].seq == 0
+    assert store.spans[1].seq == 1
+
+    // Exercise escaping with special characters
+    let weird = parse_otlp_json(std.bytes.of_str(r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"AQIDBAUGBwgJCgsMDQ4PEA==","spanId":"oaKjpKWmp6g=","name":"quote \" newline \n tab \t héllo","attributes":[{"key":"k\"1","value":{"stringValue":"v\n\"x"}}]}]}]}]}"#))?
+    assert weird.len() == 1
+    assert weird[0].attributes[0].value == "v\n\"x"
+    assert weird[0].name.contains("héllo")
+
+    let combined: Vec<Span> = []
+    for s in store.spans {
+        combined.push(s.clone())
+    }
+    for s in weird {
+        combined.push(s.clone())
+    }
+    let encoded = encode_spans_json(combined)
+    let parsed = std.json.Value.parse(std.text.from_utf8_lossy(encoded))?
+    assert parsed.is_array()
+    assert parsed.len() == 3
+    let .Some(first) = parsed.at_view(0) else { assert false }
+    let .Some(sv) = first.get_view("serviceName") else { assert false }
+    assert sv.as_str() == .Some("checkout-service")
+    let .Some(third) = parsed.at_view(2) else { assert false }
+    let .Some(attrs_v) = third.get_view("attributes") else { assert false }
+    let .Some(val_v) = attrs_v.get_view("k\"1") else { assert false }
+    assert val_v.as_str() == .Some("v\n\"x")
+
+    store.clear_all()
+    assert store.spans.len() == 0
+}
+
+fn read_http_response(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut buf, 32768) {
+            .Ok(n) => {
+                if n == 0 {
+                    break
+                }
+            }
+            .Err(_) => break,
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+fn build_raw_post(path: str, content_type: str, extra_headers: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("POST ")
+    out.push_str(path)
+    out.push_str(" HTTP/1.1\r\nHost: localhost\r\nContent-Type: ")
+    out.push_str(content_type)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nConnection: close\r\n")
+    out.push_str(extra_headers)
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn run_http_suite(port: u16, pb_body: [u8], gz_body: [u8], json_bytes: [u8]) -> bool needs { std.sys.Net } {
+    // 1. JSON in two TCP writes
+    let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? return false
+    defer std.sys.Net.close_quiet(move c1)
+    let full1 = build_raw_post("/v1/traces", "application/json", "", json_bytes)
+    std.sys.Net.send(c1, full1[0..60]) ?? return false
+    std.sys.Net.send(c1, full1[60..full1.len()]) ?? return false
+    let r1 = read_http_response(c1)
+    if !r1.contains("200 OK") { return false }
+
+    // 2. Protobuf
+    let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? return false
+    defer std.sys.Net.close_quiet(move c2)
+    std.sys.Net.send(c2, build_raw_post("/v1/traces", "application/x-protobuf", "", pb_body)) ?? return false
+    let r2 = read_http_response(c2)
+    if !r2.contains("200 OK") || !r2.contains("application/x-protobuf") { return false }
+
+    // 3. Gzip JSON
+    let c3 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? return false
+    defer std.sys.Net.close_quiet(move c3)
+    std.sys.Net.send(c3, build_raw_post("/v1/traces", "application/json", "Content-Encoding: gzip\r\n", gz_body)) ?? return false
+    let r3 = read_http_response(c3)
+    if !r3.contains("200 OK") { return false }
+
+    // 4. Chunked transfer encoding
+    let c4 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? return false
+    defer std.sys.Net.close_quiet(move c4)
+    let raw4 = std.bytes.Bytes.new()
+    raw4.push_str("POST /v1/traces HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+    let half = json_bytes.len() / 2
+    raw4.push_hex(half, 1, std.enc.Case.Lower)
+    raw4.push_str(";foo=bar\r\n")
+    raw4.push_bytes(json_bytes[0..half])
+    raw4.push_str("\r\n")
+    raw4.push_hex(json_bytes.len() - half, 1, std.enc.Case.Lower)
+    raw4.push_str("\r\n")
+    raw4.push_bytes(json_bytes[half..json_bytes.len()])
+    raw4.push_str("\r\n0\r\nX-Trailer: 1\r\n\r\n")
+    std.sys.Net.send(c4, raw4.view_of()) ?? return false
+    let r4 = read_http_response(c4)
+    if !r4.contains("200 OK") { return false }
+
+    // 5. Bad payload -> 400
+    let c5 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? return false
+    defer std.sys.Net.close_quiet(move c5)
+    std.sys.Net.send(c5, build_raw_post("/v1/traces", "application/json", "", b"{bad json")) ?? return false
+    let r5 = read_http_response(c5)
+    if !r5.contains("400 Bad Request") { return false }
+
+    // 6. Query /api/traces
+    let c6 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? return false
+    defer std.sys.Net.close_quiet(move c6)
+    std.sys.Net.send(c6, b"GET /api/traces HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") ?? return false
+    let r6 = read_http_response(c6)
+    if !r6.contains("200 OK") || !r6.contains("checkout-service") || !r6.contains("pb-service") || !r6.contains("GET /checkout") { return false }
+
+    // 7. GET / serves HTML
+    let c7 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? return false
+    defer std.sys.Net.close_quiet(move c7)
+    std.sys.Net.send(c7, b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") ?? return false
+    let r7 = read_http_response(c7)
+    if !r7.contains("200 OK") || !r7.contains("text/html") { return false }
+
+    // 8. Clear store
+    let c8 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? return false
+    defer std.sys.Net.close_quiet(move c8)
+    std.sys.Net.send(c8, b"POST /clear HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") ?? return false
+    let r8 = read_http_response(c8)
+    if !r8.contains("200 OK") { return false }
+
+    // 9. /api/traces is now empty
+    let c9 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? return false
+    defer std.sys.Net.close_quiet(move c9)
+    std.sys.Net.send(c9, b"GET /api/traces HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") ?? return false
+    let r9 = read_http_response(c9)
+    r9.ends_with("[]")
+}
+
+test "HTTP server end-to-end OTLP ingest and UI APIs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let opts = std.sys.ListenOptions {
+            reuse_addr: true,
+            reuse_port: false,
+            backlog: 64,
+            v6_only: .None,
+        }
+        let ingest_l = std.sys.Net.listen(std.sys.SocketAddr.unspecified(0), opts)?
+        defer std.sys.Net.close_quiet(move ingest_l)
+        let ui_l = std.sys.Net.listen(std.sys.SocketAddr.unspecified(0), opts)?
+        defer std.sys.Net.close_quiet(move ui_l)
+        let port = std.sys.Net.local_port(ui_l)?
+        let store = std.sync.Shared.new_mutex(Store.new())
+        defer std.sync.Shared.release_mutex(move store)
+        let stop = std.sync.Shared.new_mutex(false)
+        defer std.sync.Shared.release_mutex(move stop)
+
+        let pb_body = build_test_protobuf_request()
+        let gz_body = std.compress.gzip.compress(std.bytes.of_str(TEST_JSON_PAYLOAD))
+        let json_bytes = std.bytes.of_str(TEST_JSON_PAYLOAD)
+
+        scope {
+            let server_task = fork {
+                run_poll_server(ingest_l, ui_l, store, stop)
+            }
+            let ok = run_http_suite(port, pb_body, gz_body, json_bytes)
+            std.sync.Shared.with_mutex(stop) { mut v => v = true }
+            let joined = std.tasks.Task.join(server_task)
+            assert ok
+            match joined {
+                .Ok(code) => assert code == 0,
+                .Err(_) => assert false,
+            }
+            let remaining = std.sync.Shared.with_mutex(store) { s => s.spans.len() }
+            assert remaining == 0
+        }
+    }
+}
+

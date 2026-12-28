@@ -1,0 +1,268 @@
+namespace otel_viewer
+
+fn wrap_grpc_message(payload: [u8], flag: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(flag)
+    b.push_u32_be(payload.len().to_u32())
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn grpc_status_of(trailers: [http.H2Field]) -> str {
+    for t in trailers {
+        if std.text.from_utf8_lossy(t.name) == "grpc-status" {
+            return std.text.from_utf8_lossy(t.value)
+        }
+    }
+    ""
+}
+
+fn h2_field_val(headers: [http.H2Field], name: str) -> str {
+    for h in headers {
+        if std.text.from_utf8_lossy(h.name) == name {
+            return std.text.from_utf8_lossy(h.value)
+        }
+    }
+    ""
+}
+
+fn grpc_exchange(port: u16, pb_body: [u8], use_gzip: bool) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move c)
+    let cout = std.bytes.Bytes.new()
+    let cc = http.H2Conn.open(http.H2Role.Client, http.H2Config {}, mut cout)
+    std.sys.Net.send(c, cout.view_of())?
+    cout.clear()
+
+    let msg_bytes: Vec<u8> = if use_gzip { std.compress.gzip.compress(pb_body) } else { pb_body.to_vec() }
+    let flag: u8 = if use_gzip { 1 } else { 0 }
+    let framed = wrap_grpc_message(msg_bytes, flag)
+
+    let headers: Vec<http.H2Field> = if use_gzip {
+        [
+            http.H2Field.new(":method", "POST"),
+            http.H2Field.new(":scheme", "http"),
+            http.H2Field.new(":authority", "localhost"),
+            http.H2Field.new(":path", "/opentelemetry.proto.collector.trace.v1.TraceService/Export"),
+            http.H2Field.new("content-type", "application/grpc"),
+            http.H2Field.new("grpc-encoding", "gzip"),
+            http.H2Field.new("te", "trailers"),
+        ]
+    } else {
+        [
+            http.H2Field.new(":method", "POST"),
+            http.H2Field.new(":scheme", "http"),
+            http.H2Field.new(":authority", "localhost"),
+            http.H2Field.new(":path", "/opentelemetry.proto.collector.trace.v1.TraceService/Export"),
+            http.H2Field.new("content-type", "application/grpc"),
+            http.H2Field.new("te", "trailers"),
+        ]
+    }
+    match try cc.request(http.H2Message { headers: headers, body: framed }, mut cout) {
+        .Ok(_) => {}
+        .Err(_) => return false,
+    }
+    std.sys.Net.send(c, cout.view_of())?
+    cout.clear()
+
+    let rbuf = std.bytes.Bytes.new()
+    let rat: u64 = 0
+    let got_reply = false
+    let ok = true
+    while !got_reply {
+        loop {
+            let ev_opt = match try cc.receive(rbuf.view_of(), mut rat, mut cout) {
+                .Ok(o) => o,
+                .Err(_) => return false,
+            }
+            match ev_opt {
+                .Some(e) => match move e {
+                    .Message { message, .. } => {
+                        if h2_field_val(message.headers, ":status") != "200" {
+                            return false
+                        }
+                        if message.body.len() != 5 || message.body[0] != 0 {
+                            return false
+                        }
+                        if grpc_status_of(message.trailers) != "0" {
+                            return false
+                        }
+                        got_reply = true
+                    },
+                    _ => {},
+                },
+                .None => break,
+            }
+            if got_reply { break }
+        }
+        cout.clear()
+        if got_reply { break }
+        let n = std.sys.Net.recv_upto(c, mut rbuf, 32768)?
+        if n == 0 {
+            return false
+        }
+        if rat > 0 {
+            if rat >= rbuf.len() { rbuf.clear() } else { rbuf.consume(rat) }
+            rat = 0
+        }
+    }
+    ok
+}
+
+fn post_raw(port: u16, path: str, ct: str, body: [u8]) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move c)
+    std.sys.Net.send(c, build_raw_post(path, ct, "", body))?
+    read_http_response(c)
+}
+
+fn held_grpc_conn(ingest_port: u16, pb_body: [u8], barrier_a: std.sync.Barrier, barrier_b: std.sync.Barrier) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(ingest_port), .None)?
+    defer std.sys.Net.close_quiet(move sock)
+    let _ = barrier_a.wait()
+    let _ = barrier_b.wait()
+    let cout = std.bytes.Bytes.new()
+    let cc = http.H2Conn.open(http.H2Role.Client, http.H2Config {}, mut cout)
+    std.sys.Net.send(sock, cout.view_of())?
+    cout.clear()
+    let framed = wrap_grpc_message(pb_body, 0)
+    let headers: Vec<http.H2Field> = [
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", "localhost"),
+        http.H2Field.new(":path", "/opentelemetry.proto.collector.trace.v1.TraceService/Export"),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("te", "trailers"),
+    ]
+    match try cc.request(http.H2Message { headers: headers, body: framed }, mut cout) {
+        .Ok(_) => {}
+        .Err(_) => return false,
+    }
+    std.sys.Net.send(sock, cout.view_of())?
+    cout.clear()
+    let rbuf = std.bytes.Bytes.new()
+    let rat: u64 = 0
+    loop {
+        let replied = false
+        loop {
+            let ev_opt = match try cc.receive(rbuf.view_of(), mut rat, mut cout) {
+                .Ok(o) => o,
+                .Err(_) => return false,
+            }
+            match ev_opt {
+                .Some(e) => match move e {
+                    .Message { message, .. } => {
+                        if grpc_status_of(message.trailers) != "0" { return false }
+                        replied = true
+                    }
+                    _ => {}
+                },
+                .None => break,
+            }
+            if replied { break }
+        }
+        cout.clear()
+        if replied { break }
+        let n = std.sys.Net.recv_upto(sock, mut rbuf, 32768)?
+        if n == 0 { return false }
+        if rat > 0 {
+            if rat >= rbuf.len() { rbuf.clear() } else { rbuf.consume(rat) }
+            rat = 0
+        }
+    }
+    true
+}
+
+fn main_client_checks(ingest_port: u16, ui_port: u16, pb_body: [u8], json_body: [u8]) -> bool needs { std.sys.Net } {
+    let r1 = post_raw(ingest_port, "/v1/traces", "application/json", json_body) ?? return false
+    if !r1.contains("200 OK") { return false }
+    let g1 = grpc_exchange(ingest_port, pb_body, false) ?? false
+    if !g1 { return false }
+    let g2 = grpc_exchange(ingest_port, pb_body, true) ?? false
+    if !g2 { return false }
+    let c_ui = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(ui_port), .None) {
+        .Ok(fd) => fd,
+        .Err(_) => return false,
+    }
+    defer std.sys.Net.close_quiet(move c_ui)
+    std.sys.Net.send(c_ui, b"GET /api/traces HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") ?? return false
+    let ui_resp = read_http_response(c_ui)
+    ui_resp.contains("200 OK")
+}
+
+fn run_concurrency_scenario(ingest_port: u16, ui_port: u16, pb_body: Vec<u8>, json_body: Vec<u8>) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let n_conns: u64 = 24
+    let barrier_a = std.sync.Barrier.new(n_conns + 1)
+    let barrier_b = std.sync.Barrier.new(n_conns + 1)
+    scope {
+        let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
+        for i in 0..n_conns {
+            tasks.push(fork {
+                held_grpc_conn(ingest_port, pb_body, barrier_a, barrier_b) ?? false
+            })
+        }
+
+        // All 24 sockets are connected and idle -> reach barrier A from main thread too.
+        let _ = barrier_a.wait()
+
+        let main_ok = main_client_checks(ingest_port, ui_port, pb_body, json_body)
+
+        // Release the 24 held gRPC sockets to send their requests
+        let _ = barrier_b.wait()
+
+        let all_ok = main_ok
+        for t in move tasks {
+            let r = std.tasks.Task.join(t)
+            match r {
+                .Ok(b) => { if !b { all_ok = false } }
+                .Err(_) => all_ok = false,
+            }
+        }
+        all_ok
+    }
+}
+
+test "poll server handles concurrent persistent gRPC connections without starving accept" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let opts = std.sys.ListenOptions {
+            reuse_addr: true,
+            reuse_port: false,
+            backlog: 512,
+            v6_only: .None,
+        }
+        let ingest_l = std.sys.Net.listen(std.sys.SocketAddr.unspecified(0), opts)?
+        defer std.sys.Net.close_quiet(move ingest_l)
+        let ui_l = std.sys.Net.listen(std.sys.SocketAddr.unspecified(0), opts)?
+        defer std.sys.Net.close_quiet(move ui_l)
+        let ingest_port = std.sys.Net.local_port(ingest_l)?
+        let ui_port = std.sys.Net.local_port(ui_l)?
+        let store = std.sync.Shared.new_mutex(Store.new())
+        defer std.sync.Shared.release_mutex(move store)
+        let stop = std.sync.Shared.new_mutex(false)
+        defer std.sync.Shared.release_mutex(move stop)
+
+        let pb_body = build_test_protobuf_request()
+        let json_body = std.bytes.of_str(TEST_JSON_PAYLOAD)
+
+        scope {
+            let server_task = fork {
+                run_poll_server(ingest_l, ui_l, store, stop)
+            }
+            let ok = run_concurrency_scenario(ingest_port, ui_port, pb_body, json_body)
+            std.sync.Shared.with_mutex(stop) { mut v => v = true }
+            let srv_res = std.tasks.Task.join(server_task)
+            assert ok
+            match srv_res {
+                .Ok(code) => assert code == 0,
+                .Err(_) => assert false,
+            }
+        }
+
+        // Expected spans:
+        // - HTTP JSON: 2 spans
+        // - gRPC uncompressed: 2 spans
+        // - gRPC gzip: 2 spans (each 24 held sockets: 12 gzip? all 24 uncompressed -> 24 * 2 = 48)
+        let total = std.sync.Shared.with_mutex(store) { s => s.spans.len() }
+        assert total == 2 + 2 + 2 + 48
+    }
+}

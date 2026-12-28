@@ -1,0 +1,188 @@
+namespace otel_viewer
+
+pub struct IngestOutcome {
+    pub ok: bool,
+    pub is_json: bool,
+    pub error_message: str,
+}
+
+pub fn ingest_otlp_bytes(
+    content_type: str,
+    content_encoding: str,
+    body: [u8],
+    store: std.sync.Shared<std.sync.Mutex<Store>>,
+) -> IngestOutcome needs { std.sys.Stdio } {
+    let enc = std.text.lower(content_encoding)
+    let ct = std.text.lower(content_type)
+
+    let payload: Vec<u8> = if enc.contains("gzip") {
+        match try std.compress.gzip.decompress(body, MAX_DECOMPRESSED_BYTES) {
+            .Ok(v) => v,
+            .Err(_) => {
+                return IngestOutcome { ok: false, is_json: ct.contains("json"), error_message: "invalid gzip body" }
+            }
+        }
+    } else {
+        body.to_vec()
+    }
+
+    let is_json = ct.contains("json")
+    let parsed: Result<Vec<Span>, OtlpError> = if is_json {
+        try parse_otlp_json(payload)
+    } else {
+        try parse_otlp_protobuf(payload)
+    }
+
+    match parsed {
+        .Ok(spans) => {
+            std.sync.Shared.with_mutex(store) { mut s =>
+                s.add_all(move spans)
+            }
+            IngestOutcome { ok: true, is_json: is_json, error_message: "" }
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("otlp: rejected trace batch: ${e.message}")
+            IngestOutcome { ok: false, is_json: is_json, error_message: e.message }
+        }
+    }
+}
+
+fn grpc_decode_batch(body: [u8], grpc_encoding: str) -> Vec<Span> fails { OtlpError } {
+    let out: Vec<Span> = []
+    let pos: u64 = 0
+    while pos < body.len() {
+        if body.len() - pos < 5 {
+            fail OtlpError { message: "truncated gRPC message header" }
+        }
+        let flag = body[pos]
+        let l1 = body[pos + 1].to_u64()
+        let l2 = body[pos + 2].to_u64()
+        let l3 = body[pos + 3].to_u64()
+        let l4 = body[pos + 4].to_u64()
+        let msg_len: u64 = (l1 << 24) | (l2 << 16) | (l3 << 8) | l4
+        pos = pos + 5
+        if msg_len > MAX_BODY_BYTES || body.len() - pos < msg_len {
+            fail OtlpError { message: "gRPC message length out of bounds" }
+        }
+        let slice = body[pos..pos + msg_len]
+        if flag == 0 {
+            let spans = parse_otlp_protobuf(slice)?
+            out.append_move(move spans)
+        } else if flag == 1 {
+            if !std.text.eq_ignore_ascii_case(grpc_encoding, "gzip") {
+                fail OtlpError { message: "unsupported gRPC message compression" }
+            }
+            match try std.compress.gzip.decompress(slice, MAX_DECOMPRESSED_BYTES) {
+                .Ok(raw) => {
+                    let spans = parse_otlp_protobuf(raw)?
+                    out.append_move(move spans)
+                },
+                .Err(_) => fail OtlpError { message: "invalid gzip gRPC message" },
+            }
+        } else {
+            fail OtlpError { message: "invalid gRPC compressed flag" }
+        }
+        pos = pos + msg_len
+    }
+    out
+}
+
+fn h2_header(headers: [http.H2Field], key: str) -> str {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(h.name), key) {
+            return std.text.from_utf8_lossy(h.value)
+        }
+    }
+    ""
+}
+
+fn respond_h2_message(
+    mut c: http.H2Conn,
+    id: u32,
+    move msg: http.H2Message,
+    mut out: std.bytes.Bytes,
+    store: std.sync.Shared<std.sync.Mutex<Store>>,
+) -> bool needs { std.sys.Stdio } {
+    let content_type = h2_header(msg.headers, "content-type")
+    let path = h2_header(msg.headers, ":path")
+    let is_grpc = std.text.lower(content_type).contains("grpc") || path.starts_with("/opentelemetry.proto.")
+
+    let reply: http.H2Message = if is_grpc {
+        if path != "/opentelemetry.proto.collector.trace.v1.TraceService/Export" {
+            http.H2Message {
+                headers: [
+                    http.H2Field.new(":status", "200"),
+                    http.H2Field.new("content-type", "application/grpc"),
+                ],
+                body: [],
+                trailers: [http.H2Field.new("grpc-status", "12")],
+            }
+        } else {
+            let grpc_encoding = h2_header(msg.headers, "grpc-encoding")
+            match try grpc_decode_batch(msg.body, grpc_encoding) {
+                .Ok(spans) => {
+                    std.sync.Shared.with_mutex(store) { mut s =>
+                        s.add_all(move spans)
+                    }
+                    let gb = std.bytes.Bytes.new()
+                    gb.push_byte(0)
+                    gb.push_u32_be(0)
+                    http.H2Message {
+                        headers: [
+                            http.H2Field.new(":status", "200"),
+                            http.H2Field.new("content-type", "application/grpc"),
+                        ],
+                        body: std.bytes.Bytes.into_vec(move gb),
+                        trailers: [http.H2Field.new("grpc-status", "0")],
+                    }
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("otlp: rejected gRPC trace batch: ${e.message}")
+                    http.H2Message {
+                        headers: [
+                            http.H2Field.new(":status", "200"),
+                            http.H2Field.new("content-type", "application/grpc"),
+                        ],
+                        body: [],
+                        trailers: [http.H2Field.new("grpc-status", "3")],
+                    }
+                }
+            }
+        }
+    } else if path == "/v1/traces" || path == "/v1/traces/" {
+        let ce = h2_header(msg.headers, "content-encoding")
+        let outcome = ingest_otlp_bytes(content_type, ce, msg.body, store)
+        let status_s = if outcome.ok { "200" } else { "400" }
+        let resp_ct = if !outcome.ok { "text/plain; charset=utf-8" } else if outcome.is_json { "application/json" } else { "application/x-protobuf" }
+        let rbody: Vec<u8> = if !outcome.ok {
+            std.bytes.of_str(outcome.error_message)
+        } else if outcome.is_json {
+            std.bytes.of_str("{}")
+        } else {
+            []
+        }
+        http.H2Message {
+            headers: [
+                http.H2Field.new(":status", status_s),
+                http.H2Field.new("content-type", resp_ct),
+            ],
+            body: rbody,
+            trailers: [],
+        }
+    } else {
+        http.H2Message {
+            headers: [
+                http.H2Field.new(":status", "404"),
+                http.H2Field.new("content-type", "text/plain"),
+            ],
+            body: std.bytes.of_str("not found\n"),
+            trailers: [],
+        }
+    }
+
+    match try c.respond(id, move reply, mut out) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+

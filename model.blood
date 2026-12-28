@@ -1,0 +1,183 @@
+namespace otel_viewer
+
+pub const MAX_SPANS: u64 = 50000
+
+@derive(Eq, Show)
+pub struct OtlpError {
+    pub message: str,
+}
+
+pub struct Attr {
+    pub key: str,
+    pub value: str,
+}
+
+pub struct SpanEvent {
+    pub name: str,
+    pub time_unix_nano: u64,
+    pub attributes: Vec<Attr>,
+}
+
+pub struct Span {
+    pub trace_id: str,
+    pub span_id: str,
+    pub parent_span_id: str,
+    pub trace_state: str,
+    pub name: str,
+    pub kind: u64,
+    pub start_unix_nano: u64,
+    pub end_unix_nano: u64,
+    pub duration_ns: u64,
+    pub status_code: u64,
+    pub status_message: str,
+    pub service_name: str,
+    pub scope_name: str,
+    pub resource_attrs: Vec<Attr>,
+    pub attributes: Vec<Attr>,
+    pub events: Vec<SpanEvent>,
+    pub seq: u64,
+}
+
+pub fn new_span(service_name: str, scope_name: str, res_attrs: [Attr]) -> Span {
+    let copied_res: Vec<Attr> = []
+    for a in res_attrs {
+        copied_res.push(a.clone())
+    }
+    Span {
+        trace_id: "",
+        span_id: "",
+        parent_span_id: "",
+        trace_state: "",
+        name: "",
+        kind: 0,
+        start_unix_nano: 0,
+        end_unix_nano: 0,
+        duration_ns: 0,
+        status_code: 0,
+        status_message: "",
+        service_name: service_name.clone(),
+        scope_name: scope_name.clone(),
+        resource_attrs: copied_res,
+        attributes: [],
+        events: [],
+        seq: 0,
+    }
+}
+
+pub fn finish_span_timing(move s: Span) -> Span {
+    let dur = if s.end_unix_nano >= s.start_unix_nano {
+        s.end_unix_nano - s.start_unix_nano
+    } else {
+        0
+    }
+    Span { duration_ns: dur, ..s }
+}
+
+pub fn find_service_name(attrs: [Attr]) -> str {
+    for a in attrs {
+        if a.key == "service.name" {
+            return a.value.clone()
+        }
+    }
+    "unknown"
+}
+
+pub struct Store {
+    pub spans: Vec<Span>,
+    pub next_seq: u64,
+}
+
+pub fn Store.new() -> Store {
+    Store { spans: [], next_seq: 0 }
+}
+
+pub fn Store.add_all(mut s: Store, move incoming: Vec<Span>) {
+    for item in move incoming {
+        s.spans.push(Span { seq: s.next_seq, ..item })
+        s.next_seq = s.next_seq + 1
+    }
+    if s.spans.len() > MAX_SPANS {
+        let excess = s.spans.len() - MAX_SPANS
+        for i in 0..excess {
+            let _ = i
+            let _ = s.spans.try_remove(0)
+        }
+    }
+}
+
+pub fn Store.clear_all(mut s: Store) {
+    s.spans.clear()
+}
+
+pub fn push_json_kv_object(mut out: std.bytes.Bytes, attrs: [Attr]) {
+    out.push_str("{")
+    let first = true
+    for a in attrs {
+        if !first {
+            out.push_str(",")
+        }
+        first = false
+        std.json.push_str(mut out, a.key)
+        out.push_str(":")
+        std.json.push_str(mut out, a.value)
+    }
+    out.push_str("}")
+}
+
+pub fn encode_spans_json(spans: [Span]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(spans.len() * 256)
+    out.push_str("[")
+    let first = true
+    for s in spans {
+        if !first {
+            out.push_str(",")
+        }
+        first = false
+        out.push_str("{\"traceId\":")
+        std.json.push_str(mut out, s.trace_id)
+        out.push_str(",\"spanId\":")
+        std.json.push_str(mut out, s.span_id)
+        out.push_str(",\"parentSpanId\":")
+        std.json.push_str(mut out, s.parent_span_id)
+        out.push_str(",\"name\":")
+        std.json.push_str(mut out, s.name)
+        out.push_str(",\"kind\":")
+        out.push_u64(s.kind)
+        out.push_str(",\"serviceName\":")
+        std.json.push_str(mut out, s.service_name)
+        out.push_str(",\"scopeName\":")
+        std.json.push_str(mut out, s.scope_name)
+        out.push_str(",\"startUnixNano\":")
+        std.json.push_str(mut out, "${s.start_unix_nano}")
+        out.push_str(",\"endUnixNano\":")
+        std.json.push_str(mut out, "${s.end_unix_nano}")
+        out.push_str(",\"durationNs\":")
+        std.json.push_str(mut out, "${s.duration_ns}")
+        out.push_str(",\"statusCode\":")
+        out.push_u64(s.status_code)
+        out.push_str(",\"statusMessage\":")
+        std.json.push_str(mut out, s.status_message)
+        out.push_str(",\"attributes\":")
+        push_json_kv_object(mut out, s.attributes)
+        out.push_str(",\"resourceAttributes\":")
+        push_json_kv_object(mut out, s.resource_attrs)
+        out.push_str(",\"events\":[")
+        let first_ev = true
+        for ev in s.events {
+            if !first_ev {
+                out.push_str(",")
+            }
+            first_ev = false
+            out.push_str("{\"name\":")
+            std.json.push_str(mut out, ev.name)
+            out.push_str(",\"timeUnixNano\":")
+            std.json.push_str(mut out, "${ev.time_unix_nano}")
+            out.push_str(",\"attributes\":")
+            push_json_kv_object(mut out, ev.attributes)
+            out.push_str("}")
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]")
+    std.bytes.Bytes.into_vec(move out)
+}

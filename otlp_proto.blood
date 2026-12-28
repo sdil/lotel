@@ -1,0 +1,352 @@
+namespace otel_viewer
+
+fn pb_varint(bytes: [u8], mut pos: u64) -> u64 fails { OtlpError } {
+    let result: u64 = 0
+    for i in 0..10 {
+        if pos >= bytes.len() {
+            fail OtlpError { message: "truncated protobuf varint" }
+        }
+        let b = bytes[pos].to_u64()
+        pos = pos + 1
+        if i == 9 {
+            if b > 1 {
+                fail OtlpError { message: "protobuf varint overflow" }
+            }
+            result = result | (b << 63)
+            return result
+        }
+        let shift: u64 = i * 7
+        result = result | ((b & 0x7f) << shift)
+        if (b & 0x80) == 0 {
+            return result
+        }
+    }
+    fail OtlpError { message: "protobuf varint too long" }
+}
+
+fn pb_fixed64(bytes: [u8], mut pos: u64) -> u64 fails { OtlpError } {
+    if pos > bytes.len() || bytes.len() - pos < 8 {
+        fail OtlpError { message: "truncated protobuf fixed64" }
+    }
+    let r = std.bytes.Reader.new(bytes[pos..pos + 8])
+    let v = r.u64_le() ?? 0
+    pos = pos + 8
+    v
+}
+
+fn pb_skip(bytes: [u8], mut pos: u64, wire: u64) fails { OtlpError } {
+    if wire == 0 {
+        let _ = pb_varint(bytes, mut pos)?
+        return
+    }
+    if wire == 1 {
+        if pos > bytes.len() || bytes.len() - pos < 8 {
+            fail OtlpError { message: "truncated fixed64 field" }
+        }
+        pos = pos + 8
+        return
+    }
+    if wire == 2 {
+        let n = pb_varint(bytes, mut pos)?
+        if pos > bytes.len() || n > bytes.len() - pos {
+            fail OtlpError { message: "truncated length-delimited field" }
+        }
+        pos = pos + n
+        return
+    }
+    if wire == 5 {
+        if pos > bytes.len() || bytes.len() - pos < 4 {
+            fail OtlpError { message: "truncated fixed32 field" }
+        }
+        pos = pos + 4
+        return
+    }
+    fail OtlpError { message: "unsupported protobuf wire type" }
+}
+
+fn pb_bytes(bytes: [u8], mut pos: u64) -> [u8] fails { OtlpError } {
+    let n = pb_varint(bytes, mut pos)?
+    if pos > bytes.len() || n > bytes.len() - pos {
+        fail OtlpError { message: "length-delimited field out of bounds" }
+    }
+    let start = pos
+    pos = pos + n
+    bytes[start..pos]
+}
+
+fn pb_any_value(b: [u8]) -> str fails { OtlpError } {
+    let pos: u64 = 0
+    let out: str = ""
+    while pos < b.len() {
+        let tag = pb_varint(b, mut pos)?
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 0 {
+            fail OtlpError { message: "invalid field number 0" }
+        }
+        if field == 1 && wire == 2 {
+            out = std.text.from_utf8_lossy(pb_bytes(b, mut pos)?)
+        } else if field == 2 && wire == 0 {
+            let v = pb_varint(b, mut pos)?
+            out = if v != 0 { "true" } else { "false" }
+        } else if field == 3 && wire == 0 {
+            let v = pb_varint(b, mut pos)?.to_i64()
+            out = "$v"
+        } else if field == 4 && wire == 1 {
+            let f = std.f64.from_bits(pb_fixed64(b, mut pos)?)
+            out = "$f"
+        } else if field == 5 && wire == 2 {
+            let av = pb_bytes(b, mut pos)?
+            let ap: u64 = 0
+            let items: Vec<str> = []
+            while ap < av.len() {
+                let atag = pb_varint(av, mut ap)?
+                let afield = atag >> 3
+                let awire = atag & 7
+                if afield == 1 && awire == 2 {
+                    items.push(pb_any_value(pb_bytes(av, mut ap)?)?)
+                } else {
+                    pb_skip(av, mut ap, awire)?
+                }
+            }
+            let joined = std.text.join(items, ", ")
+            out = "[${joined}]"
+        } else if field == 6 && wire == 2 {
+            let kvl = pb_bytes(b, mut pos)?
+            let kp: u64 = 0
+            let parts: Vec<str> = []
+            while kp < kvl.len() {
+                let ktag = pb_varint(kvl, mut kp)?
+                let kfield = ktag >> 3
+                let kwire = ktag & 7
+                if kfield == 1 && kwire == 2 {
+                    let kv = pb_key_value(pb_bytes(kvl, mut kp)?)?
+                    parts.push("${kv.key}=${kv.value}")
+                } else {
+                    pb_skip(kvl, mut kp, kwire)?
+                }
+            }
+            let joined = std.text.join(parts, ", ")
+            out = "{${joined}}"
+        } else if field == 7 && wire == 2 {
+            out = std.enc.hex_str(pb_bytes(b, mut pos)?)
+        } else {
+            pb_skip(b, mut pos, wire)?
+        }
+    }
+    out
+}
+
+fn pb_key_value(b: [u8]) -> Attr fails { OtlpError } {
+    let pos: u64 = 0
+    let key: str = ""
+    let value: str = ""
+    while pos < b.len() {
+        let tag = pb_varint(b, mut pos)?
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 0 {
+            fail OtlpError { message: "invalid field number 0" }
+        }
+        if field == 1 && wire == 2 {
+            key = std.text.from_utf8_lossy(pb_bytes(b, mut pos)?)
+        } else if field == 2 && wire == 2 {
+            value = pb_any_value(pb_bytes(b, mut pos)?)?
+        } else {
+            pb_skip(b, mut pos, wire)?
+        }
+    }
+    Attr { key: key, value: value }
+}
+
+fn pb_status(b: [u8]) -> (u64, str) fails { OtlpError } {
+    let pos: u64 = 0
+    let code: u64 = 0
+    let message: str = ""
+    while pos < b.len() {
+        let tag = pb_varint(b, mut pos)?
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 2 && wire == 2 {
+            message = std.text.from_utf8_lossy(pb_bytes(b, mut pos)?)
+        } else if field == 3 && wire == 0 {
+            code = pb_varint(b, mut pos)?
+        } else {
+            pb_skip(b, mut pos, wire)?
+        }
+    }
+    (code, message)
+}
+
+fn pb_event(b: [u8]) -> SpanEvent fails { OtlpError } {
+    let pos: u64 = 0
+    let name: str = ""
+    let time_ns: u64 = 0
+    let attrs: Vec<Attr> = []
+    while pos < b.len() {
+        let tag = pb_varint(b, mut pos)?
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 1 && wire == 1 {
+            time_ns = pb_fixed64(b, mut pos)?
+        } else if field == 2 && wire == 2 {
+            name = std.text.from_utf8_lossy(pb_bytes(b, mut pos)?)
+        } else if field == 3 && wire == 2 {
+            attrs.push(pb_key_value(pb_bytes(b, mut pos)?)?)
+        } else {
+            pb_skip(b, mut pos, wire)?
+        }
+    }
+    SpanEvent { name: name, time_unix_nano: time_ns, attributes: attrs }
+}
+
+fn pb_scope_name(b: [u8]) -> str fails { OtlpError } {
+    let pos: u64 = 0
+    let name: str = ""
+    while pos < b.len() {
+        let tag = pb_varint(b, mut pos)?
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 1 && wire == 2 {
+            name = std.text.from_utf8_lossy(pb_bytes(b, mut pos)?)
+        } else {
+            pb_skip(b, mut pos, wire)?
+        }
+    }
+    name
+}
+
+fn pb_resource_attrs(b: [u8]) -> Vec<Attr> fails { OtlpError } {
+    let pos: u64 = 0
+    let out: Vec<Attr> = []
+    while pos < b.len() {
+        let tag = pb_varint(b, mut pos)?
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 1 && wire == 2 {
+            out.push(pb_key_value(pb_bytes(b, mut pos)?)?)
+        } else {
+            pb_skip(b, mut pos, wire)?
+        }
+    }
+    out
+}
+
+fn pb_span(
+    b: [u8],
+    service_name: str,
+    scope_name: str,
+    res_attrs: [Attr],
+    mut out: Vec<Span>,
+) fails { OtlpError } {
+    let s = new_span(service_name, scope_name, res_attrs)
+    let pos: u64 = 0
+    while pos < b.len() {
+        let tag = pb_varint(b, mut pos)?
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 0 {
+            fail OtlpError { message: "invalid field number 0" }
+        }
+        if field == 1 && wire == 2 {
+            s.trace_id = std.enc.hex_str(pb_bytes(b, mut pos)?)
+        } else if field == 2 && wire == 2 {
+            s.span_id = std.enc.hex_str(pb_bytes(b, mut pos)?)
+        } else if field == 3 && wire == 2 {
+            s.trace_state = std.text.from_utf8_lossy(pb_bytes(b, mut pos)?)
+        } else if field == 4 && wire == 2 {
+            s.parent_span_id = std.enc.hex_str(pb_bytes(b, mut pos)?)
+        } else if field == 5 && wire == 2 {
+            s.name = std.text.from_utf8_lossy(pb_bytes(b, mut pos)?)
+        } else if field == 6 && wire == 0 {
+            s.kind = pb_varint(b, mut pos)?
+        } else if field == 7 && wire == 1 {
+            s.start_unix_nano = pb_fixed64(b, mut pos)?
+        } else if field == 8 && wire == 1 {
+            s.end_unix_nano = pb_fixed64(b, mut pos)?
+        } else if field == 9 && wire == 2 {
+            s.attributes.push(pb_key_value(pb_bytes(b, mut pos)?)?)
+        } else if field == 11 && wire == 2 {
+            s.events.push(pb_event(pb_bytes(b, mut pos)?)?)
+        } else if field == 15 && wire == 2 {
+            let st = pb_status(pb_bytes(b, mut pos)?)?
+            s.status_code = st.0
+            s.status_message = st.1
+        } else {
+            pb_skip(b, mut pos, wire)?
+        }
+    }
+    out.push(finish_span_timing(move s))
+}
+
+fn pb_scope_spans(
+    b: [u8],
+    service_name: str,
+    res_attrs: [Attr],
+    mut out: Vec<Span>,
+) fails { OtlpError } {
+    let scope_name: str = ""
+    let p1: u64 = 0
+    while p1 < b.len() {
+        let tag = pb_varint(b, mut p1)?
+        if (tag >> 3) == 1 && (tag & 7) == 2 {
+            scope_name = pb_scope_name(pb_bytes(b, mut p1)?)?
+        } else {
+            pb_skip(b, mut p1, tag & 7)?
+        }
+    }
+    let p2: u64 = 0
+    while p2 < b.len() {
+        let tag = pb_varint(b, mut p2)?
+        if (tag >> 3) == 2 && (tag & 7) == 2 {
+            let sp = pb_bytes(b, mut p2)?
+            pb_span(sp, service_name, scope_name, res_attrs, mut out)?
+        } else {
+            pb_skip(b, mut p2, tag & 7)?
+        }
+    }
+}
+
+fn pb_resource_spans(b: [u8], mut out: Vec<Span>) fails { OtlpError } {
+    let res_attrs: Vec<Attr> = []
+    let p1: u64 = 0
+    while p1 < b.len() {
+        let tag = pb_varint(b, mut p1)?
+        if (tag >> 3) == 1 && (tag & 7) == 2 {
+            res_attrs = pb_resource_attrs(pb_bytes(b, mut p1)?)?
+        } else {
+            pb_skip(b, mut p1, tag & 7)?
+        }
+    }
+    let service_name = find_service_name(res_attrs)
+    let p2: u64 = 0
+    while p2 < b.len() {
+        let tag = pb_varint(b, mut p2)?
+        if (tag >> 3) == 2 && (tag & 7) == 2 {
+            let ss = pb_bytes(b, mut p2)?
+            pb_scope_spans(ss, service_name, res_attrs, mut out)?
+        } else {
+            pb_skip(b, mut p2, tag & 7)?
+        }
+    }
+}
+
+pub fn parse_otlp_protobuf(body: [u8]) -> Vec<Span> fails { OtlpError } {
+    let out: Vec<Span> = []
+    let pos: u64 = 0
+    while pos < body.len() {
+        let tag = pb_varint(body, mut pos)?
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 0 {
+            fail OtlpError { message: "invalid field number 0" }
+        }
+        if field == 1 && wire == 2 {
+            let rs = pb_bytes(body, mut pos)?
+            pb_resource_spans(rs, mut out)?
+        } else {
+            pb_skip(body, mut pos, wire)?
+        }
+    }
+    out
+}

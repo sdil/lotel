@@ -1,0 +1,58 @@
+namespace otel_viewer
+
+fn env_port(name: str, fallback_name: str, default_port: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(s) => return std.num.parse_u64(s) ?? default_port,
+        .None => {}
+    }
+    if !fallback_name.is_empty() {
+        match std.sys.Env.var(fallback_name) {
+            .Some(s2) => return std.num.parse_u64(s2) ?? default_port,
+            .None => {}
+        }
+    }
+    default_port
+}
+
+fn run_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Env } {
+    let ingest_port_num = std.num.clamp(env_port("OTEL_VIEWER_OTLP_PORT", "", 4317), 1, 65535)
+    let ui_port_num = std.num.clamp(env_port("OTEL_VIEWER_UI_PORT", "OTEL_VIEWER_PORT", 8124), 1, 65535)
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 512,
+        v6_only: .None,
+    }
+
+    let ui_listener = match try std.sys.Net.listen(std.sys.SocketAddr.unspecified(ui_port_num.to_u16()), opts) {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("otel-viewer: failed to bind UI port ${ui_port_num} (already in use? set OTEL_VIEWER_UI_PORT)")
+            return 1
+        }
+    }
+    defer std.sys.Net.close_quiet(move ui_listener)
+
+    let ingest_listener = match try std.sys.Net.listen(std.sys.SocketAddr.unspecified(ingest_port_num.to_u16()), opts) {
+        .Ok(fd2) => fd2,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("otel-viewer: failed to bind OTLP ingest port ${ingest_port_num} (already in use? set OTEL_VIEWER_OTLP_PORT)")
+            return 1
+        }
+    }
+    defer std.sys.Net.close_quiet(move ingest_listener)
+
+    let store = std.sync.Shared.new_mutex(Store.new())
+    defer std.sync.Shared.release_mutex(move store)
+    let stop = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move stop)
+
+    std.sys.Stdio.write_out("otel-viewer: UI on http://localhost:${ui_port_num}/ | OTLP/HTTP+gRPC trace ingest on port ${ingest_port_num}\n") ?? ()
+    run_poll_server(ingest_listener, ui_listener, store, stop)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run_server()
+    }
+}
