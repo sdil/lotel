@@ -1,47 +1,45 @@
-# otel-viewer
+# OTel Viewer (macOS app, Rust + Rune UI)
 
-Minimal OpenTelemetry trace viewer written in [Blood](https://github.com/anomalyco/blood). Keeps spans in memory and serves a simple web UI.
+Native macOS OpenTelemetry trace viewer written in **Rust** using the [Rune UI](https://github.com/anomalyco/rune) framework (`anomalyco/rune`, Metal backend). Receives OTLP traces over gRPC and HTTP, keeps them in memory, and displays them in a native macOS window.
 
-## Ports
+## Build & run
 
-- **OTLP trace ingest: port `4317`** — accepts **OTLP/gRPC** (plaintext HTTP/2, `/opentelemetry.proto.collector.trace.v1.TraceService/Export`) and **OTLP/HTTP** (`POST /v1/traces`) on the same port.
-  - gRPC supports per-message protobuf with `identity` or `gzip` compression.
-  - HTTP supports `application/x-protobuf` and `application/json`, optional `Content-Encoding: gzip`, `Content-Length` and chunked bodies.
-- **Web UI: port `8124`** — open **http://localhost:8124/**. `/v1/traces` is also accepted on `8124` for convenience.
-
-Binds `0.0.0.0` on both ports, so Docker containers reaching `host.docker.internal:4317` can send either gRPC or HTTP/protobuf traces here without changing their `OTEL_EXPORTER_OTLP_ENDPOINT`.
-
-## Run
+Requires the Rust toolchain pinned in `rust-toolchain.toml` (`1.99.1`).
 
 ```sh
-blood build
-./otel_viewer
+cargo run
 ```
 
-Env overrides:
-- `OTEL_VIEWER_OTLP_PORT` — OTLP ingest port (default `4317`)
-- `OTEL_VIEWER_UI_PORT` — UI port (default `8124`; `OTEL_VIEWER_PORT` also works as an alias)
+Or build and launch the macOS `.app` bundle:
 
-Point an OpenTelemetry SDK at `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317` (works for both `grpc` and `http/protobuf` exporters).
+```sh
+./build_app.sh            # debug profile (fast rebuilds; deps opt-level 2)
+./build_app.sh --release  # optimized release build
+open OTelViewer.app
+```
 
-## HTTP endpoints
+OTLP trace ingest listens on **port `4317`** (binds `0.0.0.0`), accepting both:
+- **OTLP/gRPC** (plaintext HTTP/2, protobuf, `identity` or `gzip` message compression)
+- **OTLP/HTTP** (`POST http://localhost:4317/v1/traces`, protobuf or JSON, optional `Content-Encoding: gzip`, `Content-Length` and chunked bodies, HTTP/1.1 and HTTP/2)
 
-| Method & path | Purpose |
-|---|---|
-| `POST /v1/traces` | OTLP/HTTP trace ingestion (ports `4317` and `8124`) |
-| `GET /` | Minimal web UI (auto-refreshes every 2s, filter and Clear). Click a trace to open its detail view with a waterfall timeline and span inspector (attributes, events, resource attributes, parent-span navigation, copyable trace ID). |
-| `GET /api/traces` | All stored spans as JSON |
-| `POST /clear` | Clears the in-memory store |
-| `GET /healthz` | Health check (`ok`) |
+Override ingest port with `OTEL_VIEWER_OTLP_PORT` (default `4317`).
 
-## Notes
+Point an OpenTelemetry SDK at `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317` (works for `grpc` and `http/protobuf` exporters). Docker containers can use `http://host.docker.internal:4317`.
 
-- Storage is in memory only (nothing written to disk). Keeps the most recent **50,000** spans.
+## Features
+
+- **Trace list** — grouped by trace with root span name, services, span/error counts, start time and duration; wide **Search / filter** field in the main section above the trace cards (with match count and `Clear filter`); live refresh with a `Live: ON` / `Live: OFF` toggle; **`Light mode` / `Dark mode`** toggle (dark by default); `Clear` button; `Esc` / `← All traces` to go back.
+- **Top navbar** — generous 26 pt top margin with macOS traffic lights clear above buttons, divider, `Live` toggle, `Light mode` / `Dark mode`, `Service map`, `Clear`.
+- **Trace details** — click any trace card to inspect it (**`Both` service map + waterfall by default**; switch with **Map / Waterfall / Both**):
+  - Waterfall timeline with parent/child indentation, proportional bars with event ticks, `ERROR` badges, **resizable Span column** (drag the divider between `Span` and `Timeline` — by default `Span` fills all remaining left width with `Timeline` and `Duration` on the right; double-click divider to reset), and **collapse/expand** toggles (`▾`/`▸`) on parent spans (`+N hidden` while collapsed) plus **Expand all** / **Collapse all**.
+  - Span inspector on the right: status and error message, duration/offset/start time, trace/span IDs, scope, parent-span jump button, attributes, events with attributes, and resource attributes. Clicking a span in the waterfall **highlights its service on the service map** (highlight ring + edges, map side panel details, and panning to it if off-screen).
+  - **Service map**: large readable nodes with service accent stripes and avg/p95 stats, orthogonal edges with call-count pills and red error edges, auto-fit zoom, `−` / `%` / `+` / `Reset` controls (never collapse the view), trackpad wheel pan & pinch/Ctrl+wheel zoom, drag to pan, clickable nodes and spans in the side panel.
+- **Global service map** — **Service map** button in the top bar shows the cross-service dependency map across all traces; clicking a span in the side panel jumps straight into its trace inspector.
+
+Data is stored in memory only (keeps the most recent **50,000** spans). Helper endpoints on the ingest port: `GET /api/traces` (or `GET /v1/traces`), `POST /clear` (or `POST /api/clear`, `DELETE /api/traces`), and `GET /healthz`.
 
 ## Test
 
 ```sh
-blood check
-blood test
-blood lint
+cargo test
 ```

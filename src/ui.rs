@@ -1,0 +1,1919 @@
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use rune::tok::type_;
+use rune::{
+    Align, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, ScrollSpec, Shape, TextStyle, Tx, WheelEvent, canvas,
+    col, el, row, spacer, text, text_input,
+};
+
+use crate::model::{Attr, Span, SpanEvent};
+use crate::state::AppState;
+use crate::trace::{
+    AppScreen, MapLayout, MapNodeBox, RowItem, TraceSummary, TraceView, compute_map_layout,
+    default_root_span, edge_geom, fit_str, fmt_clock_ns, fmt_dur_compact, fmt_dur_ns, kind_label,
+    plural_spans, root_service_name, status_label, svc_accent_rgb, trace_err_count, trace_max_end,
+    trace_min_start, trace_spans_of,
+};
+
+// ---------------- Palette & typography ----------------
+
+#[derive(Clone, Copy)]
+pub struct Pal {
+    pub bg: Color,
+    pub card: Color,
+    pub hover: Color,
+    pub sel: Color,
+    pub border: Color,
+    pub text: Color,
+    pub muted: Color,
+    pub dim: Color,
+    pub accent: Color,
+    pub bar: Color,
+    pub track: Color,
+    pub ok: Color,
+    pub err: Color,
+    pub err_bg: Color,
+    pub err_bar: Color,
+    pub pill: Color,
+    pub line_normal: Color,
+    pub line_err: Color,
+    pub pill_fill: Color,
+    pub pill_stroke: Color,
+    pub sel_card_bg: Color,
+    pub map_bg: Color,
+}
+
+fn dark_palette() -> Pal {
+    Pal {
+        bg: Color::srgb(0x141416),
+        card: Color::srgb(0x1e1e23),
+        hover: Color::srgb(0x2a2a33),
+        sel: Color::srgb(0x2c2d4a),
+        border: Color::srgb(0x32323c),
+        text: Color::srgb(0xf4f4f5),
+        muted: Color::srgb(0xa1a1aa),
+        dim: Color::srgb(0x71717a),
+        accent: Color::srgb(0x818cf8),
+        bar: Color::srgb(0x6366f1),
+        track: Color::srgb(0x2a2a34),
+        ok: Color::srgb(0x34d399),
+        err: Color::srgb(0xf87171),
+        err_bg: Color::srgb(0x3a1d22),
+        err_bar: Color::srgb(0xef4444),
+        pill: Color::srgb(0x26262e),
+        line_normal: Color::srgb(0x555563),
+        line_err: Color::srgb(0xef4444),
+        pill_fill: Color::srgb(0x202028),
+        pill_stroke: Color::srgb(0x3a3a46),
+        sel_card_bg: Color::srgb(0x2b2d50),
+        map_bg: Color::srgb(0x141416),
+    }
+}
+
+fn light_palette() -> Pal {
+    Pal {
+        bg: Color::srgb(0xf5f5f7),
+        card: Color::srgb(0xffffff),
+        hover: Color::srgb(0xf0f0f5),
+        sel: Color::srgb(0xe6eaff),
+        border: Color::srgb(0xdcdce3),
+        text: Color::srgb(0x18181b),
+        muted: Color::srgb(0x52525b),
+        dim: Color::srgb(0x71717a),
+        accent: Color::srgb(0x4338ca),
+        bar: Color::srgb(0x6366f1),
+        track: Color::srgb(0xecedf2),
+        ok: Color::srgb(0x059669),
+        err: Color::srgb(0xdc2626),
+        err_bg: Color::srgb(0xfef2f2),
+        err_bar: Color::srgb(0xef4444),
+        pill: Color::srgb(0xf4f4f7),
+        line_normal: Color::srgb(0x9ca3af),
+        line_err: Color::srgb(0xef4444),
+        pill_fill: Color::srgb(0xffffff),
+        pill_stroke: Color::srgb(0xd4d4dc),
+        sel_card_bg: Color::srgb(0xeef0ff),
+        map_bg: Color::srgb(0xf7f8fa),
+    }
+}
+
+pub fn palette_for(light_mode: bool) -> Pal {
+    if light_mode {
+        light_palette()
+    } else {
+        dark_palette()
+    }
+}
+
+fn f_title() -> TextStyle {
+    TextStyle::new(15.0, 600.0)
+}
+
+fn f_bold() -> TextStyle {
+    TextStyle::new(13.0, 600.0)
+}
+
+fn f_body() -> TextStyle {
+    type_::BODY
+}
+
+fn f_small() -> TextStyle {
+    TextStyle::new(12.0, 400.0)
+}
+
+fn f_small_bold() -> TextStyle {
+    TextStyle::new(12.0, 600.0)
+}
+
+fn f_sec() -> TextStyle {
+    TextStyle::new(12.0, 600.0)
+}
+
+fn f_mono() -> TextStyle {
+    TextStyle::new(12.0, 400.0).mono()
+}
+
+fn f_mono_bold() -> TextStyle {
+    TextStyle::new(12.0, 600.0).mono()
+}
+
+fn btn(key: impl Into<String>, label: &str, p: Pal, active: bool) -> El {
+    let label_s = label.to_string();
+    let key_s: String = key.into();
+    let (bg, fg, bcol, font) = if active {
+        (p.sel_card_bg, p.accent, p.accent, f_small_bold())
+    } else {
+        (p.card, p.text, p.border, f_body())
+    };
+    el()
+        .key(key_s)
+        .role("button")
+        .label(label)
+        .h(32.0)
+        .px(11.0)
+        .items_center()
+        .justify_center()
+        .radius(6.0)
+        .fill(bg)
+        .border(1.0, bcol)
+        .hover_fill(if active { p.sel_card_bg } else { p.hover })
+        .cursor(Cursor::Pointer)
+        .focusable(true)
+        .child(text(label_s).font(font).color(fg).truncate())
+}
+
+// ---------------- Top navbar & filter bar ----------------
+
+fn draw_top_header(s: &AppState, p: Pal, traces_count: usize) -> El {
+    let live_txt = if s.live { "Live: ON" } else { "Live: OFF" };
+    let theme_txt = if s.light_mode { "Dark mode" } else { "Light mode" };
+    let port_txt = format!("OTLP :{}", s.ingest_port);
+    let info = format!("{} across {} traces", plural_spans(s.spans.len()), traces_count);
+
+    let mut bar = row()
+        .key("top-header")
+        .w_full()
+        .h(76.0)
+        .pl(20.0)
+        .pr(20.0)
+        .pt(26.0)
+        .pb(12.0)
+        .gap(10.0)
+        .items_center()
+        .fill(p.card)
+        .child(text("OTel Viewer").font(f_title()).color(p.text))
+        .child(text(port_txt).font(f_small()).color(p.muted).ml(4.0))
+        .child(text(info).font(f_small()).color(p.muted));
+
+    if s.ingest_error.is_some() {
+        bar = bar.child(
+            text("Ingest offline (port busy)")
+                .font(f_small_bold())
+                .color(p.err)
+                .ml(6.0),
+        );
+    }
+
+    bar = bar
+        .child(spacer())
+        .child(btn("live-btn", live_txt, p, s.live).on_press(|s: &mut AppState| s.toggle_live()))
+        .child(
+            btn("theme-btn", theme_txt, p, false)
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.toggle_theme(tx)),
+        )
+        .child(
+            btn(
+                "gmap-btn",
+                "Service map",
+                p,
+                s.screen == AppScreen::GlobalMap,
+            )
+            .on_press(|s: &mut AppState| {
+                if s.screen == AppScreen::GlobalMap {
+                    s.back();
+                } else {
+                    s.open_global_map();
+                }
+            }),
+        )
+        .child(btn("clear-btn", "Clear", p, false).on_press(|s: &mut AppState| s.clear()));
+
+    if let Some(err) = &s.ingest_error {
+        col()
+            .key("top-navbar")
+            .w_full()
+            .h(105.0)
+            .fill(p.card)
+            .child(bar)
+            .child(
+                row()
+                    .w_full()
+                    .h(27.0)
+                    .px(20.0)
+                    .items_center()
+                    .gap(8.0)
+                    .fill(p.err_bg)
+                    .border_sides([1.0, 0.0, 1.0, 0.0], p.border)
+                    .child(
+                        text(format!("OTLP ingest error: {err}"))
+                            .font(f_small())
+                            .color(p.err)
+                            .truncate()
+                            .w_full(),
+                    ),
+            )
+            .child(el().w_full().h(1.0).fill(p.border))
+    } else {
+        col()
+            .key("top-navbar")
+            .w_full()
+            .h(77.0)
+            .fill(p.card)
+            .child(bar)
+            .child(el().w_full().h(1.0).fill(p.border))
+    }
+}
+
+fn draw_filter_bar(s: &AppState, p: Pal, matching: usize) -> El {
+    let shown_txt = if s.filter_edit.text.is_empty() {
+        "Showing all traces".to_string()
+    } else if matching == 1 {
+        "1 matching trace".to_string()
+    } else {
+        format!("{matching} matching traces")
+    };
+
+    let mut r = row()
+        .key("main-filter-bar")
+        .w_full()
+        .h(56.0)
+        .px(16.0)
+        .py(6.0)
+        .gap(12.0)
+        .items_center()
+        .child(text("Search").font(f_bold()).color(p.text))
+        .child(
+            text_input(&s.filter_edit, f_body())
+                .key("main-search-field")
+                .label("Search traces")
+                .placeholder("Search by service, span name, or trace ID...", p.dim)
+                .color(p.text)
+                .caret(p.text, p.accent.alpha(0.25))
+                .grow(1.0)
+                .h(36.0)
+                .px(12.0)
+                .align_y(Align::Center)
+                .radius(6.0)
+                .fill(p.card)
+                .border(1.0, p.border)
+                .focus_border(p.accent),
+        )
+        .child(text(shown_txt).font(f_small()).color(p.muted));
+
+    if !s.filter_edit.text.is_empty() {
+        r = r.child(
+            btn("clear-filter-btn", "Clear filter", p, false)
+                .on_press(|s: &mut AppState| s.clear_filter()),
+        );
+    }
+    r
+}
+
+// ---------------- Trace list ----------------
+
+fn trace_card(t: &TraceSummary, p: Pal) -> El {
+    let tid = t.trace_id.clone();
+    let cnt_txt = if t.err_count > 0 {
+        format!("{} err · {}", t.err_count, plural_spans(t.span_count))
+    } else {
+        plural_spans(t.span_count)
+    };
+    let cnt_col = if t.err_count > 0 { p.err } else { p.muted };
+    let cnt_font = if t.err_count > 0 { f_small_bold() } else { f_small() };
+    let short_tid = if t.trace_id.len() >= 12 {
+        t.trace_id[..12].to_string()
+    } else {
+        t.trace_id.clone()
+    };
+    let sub_txt = format!("{}  ·  {}", fit_str(&t.services_text, 72), short_tid);
+
+    el()
+        .w_full()
+        .h(78.0)
+        .pb(10.0)
+        .child(
+            col()
+                .w_full()
+                .h(68.0)
+                .px(12.0)
+                .pt(9.0)
+                .pb(8.0)
+                .gap(5.0)
+                .radius(8.0)
+                .fill(p.card)
+                .border(1.0, p.border)
+                .hover_fill(p.hover)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut AppState| s.open_trace(&tid))
+                .child(
+                    row()
+                        .w_full()
+                        .h(25.0)
+                        .gap(10.0)
+                        .items_center()
+                        .child(
+                            el()
+                                .size(8.0, 8.0)
+                                .radius(4.0)
+                                .fill(if t.err_count > 0 { p.err } else { p.ok }),
+                        )
+                        .child(
+                            text(t.root_name.clone())
+                                .font(f_bold())
+                                .color(p.text)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink(),
+                        )
+                        .child(text(cnt_txt).font(cnt_font).color(cnt_col))
+                        .child(text(fmt_clock_ns(t.min_start)).font(f_mono()).color(p.muted))
+                        .child(text(fmt_dur_ns(t.dur_ns)).font(f_mono_bold()).color(p.text)),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .h(20.0)
+                        .pl(18.0)
+                        .gap(8.0)
+                        .items_center()
+                        .child(
+                            text(sub_txt)
+                                .font(f_small())
+                                .color(p.muted)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink(),
+                        )
+                        .child(text("Open ›").font(f_small()).color(p.muted)),
+                ),
+        )
+}
+
+fn draw_trace_list(s: &AppState, p: Pal) -> El {
+    let summaries = s.filtered_summaries();
+    if summaries.is_empty() {
+        let mut empty = col()
+            .key("empty-list")
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(10.0)
+            .padding(20.0);
+        if s.spans.is_empty() {
+            empty = empty
+                .child(
+                    text("No traces yet")
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(p.text),
+                )
+                .child(
+                    text(format!(
+                        "Listening for OTLP/gRPC and OTLP/HTTP traces on port {}",
+                        s.ingest_port
+                    ))
+                    .font(f_small())
+                    .color(p.muted),
+                )
+                .child(
+                    text(format!(
+                        "OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:{}",
+                        s.ingest_port
+                    ))
+                    .font(f_mono())
+                    .color(p.dim)
+                    .mt(6.0),
+                );
+        } else {
+            empty = empty.child(
+                text("No traces match the current filter")
+                    .font(f_body())
+                    .color(p.muted),
+            );
+        }
+        return empty;
+    }
+
+    let key_items = Arc::clone(&summaries);
+    let build_items = summaries;
+    col()
+        .key("trace-list-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .virtual_rows_version((s.rev, s.filter_edit.text.clone()))
+        .virtual_rows(
+            build_items.len(),
+            78.0,
+            move |_: &AppState, i: usize| -> Cow<'_, str> {
+                Cow::Owned(format!("trace-card-{}", key_items[i].trace_id))
+            },
+            move |_: &AppState, i: usize| trace_card(&build_items[i], p),
+        )
+}
+
+// ---------------- Span inspector ----------------
+
+fn find_selected_ix(trace_spans: &[Arc<Span>], sel_sid: &str) -> Option<usize> {
+    if !sel_sid.is_empty() {
+        if let Some(i) = trace_spans.iter().position(|sp| sp.span_id == sel_sid) {
+            return Some(i);
+        }
+    }
+    if trace_spans.is_empty() {
+        return None;
+    }
+    if let Some(root) = default_root_span(trace_spans) {
+        if let Some(i) = trace_spans.iter().position(|sp| sp.span_id == root) {
+            return Some(i);
+        }
+    }
+    Some(0)
+}
+
+fn meta_row(label: &str, value: String, p: Pal) -> El {
+    row()
+        .w_full()
+        .items_start()
+        .gap(8.0)
+        .py(2.0)
+        .child(
+            text(label.to_string())
+                .font(f_small())
+                .color(p.muted)
+                .w(88.0)
+                .shrink(),
+        )
+        .child(
+            text(value)
+                .font(f_mono())
+                .color(p.text)
+                .wrap()
+                .grow(1.0)
+                .shrink(),
+        )
+}
+
+fn kv_section(key: &str, title: String, attrs: &[Attr], p: Pal) -> El {
+    let mut c = col().key(key.to_string()).w_full().gap(3.0).pt(6.0).child(
+        text(title)
+            .font(f_sec())
+            .color(p.accent)
+            .wrap()
+            .w_full(),
+    );
+    if attrs.is_empty() {
+        c = c.child(text("none").font(f_small()).color(p.dim).h(20.0));
+    } else {
+        for (i, a) in attrs.iter().enumerate() {
+            c = c.child(
+                row()
+                    .key(format!("kv-{i}"))
+                    .w_full()
+                    .items_start()
+                    .gap(8.0)
+                    .py(2.0)
+                    .child(
+                        text(a.key.clone())
+                            .font(f_small())
+                            .color(p.muted)
+                            .wrap()
+                            .max_lines(3)
+                            .w(136.0)
+                            .shrink(),
+                    )
+                    .child(
+                        text(a.value.clone())
+                            .font(f_mono())
+                            .color(p.text)
+                            .wrap()
+                            .max_lines(6)
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            );
+        }
+    }
+    c
+}
+
+fn draw_span_inspector(
+    s: &AppState,
+    p: Pal,
+    trace_spans: &[Arc<Span>],
+    tmin: u64,
+) -> El {
+    let sel_ix = find_selected_ix(trace_spans, &s.selected_span);
+    let mut body = col()
+        .w_full()
+        .h_fit()
+        .padding(14.0)
+        .gap(6.0);
+
+    if let Some(ix) = sel_ix {
+        let sp = &trace_spans[ix];
+        let status_col = if sp.status_code == 2 {
+            p.err
+        } else if sp.status_code == 1 {
+            p.ok
+        } else {
+            p.muted
+        };
+        body = body
+            .child(
+                text(sp.name.clone())
+                    .font(f_title())
+                    .color(p.text)
+                    .wrap()
+                    .w_full(),
+            )
+            .child(
+                text(format!(
+                    "{} · {} · {}",
+                    status_label(sp.status_code),
+                    kind_label(sp.kind),
+                    sp.service_name
+                ))
+                .font(f_small_bold())
+                .color(status_col)
+                .wrap()
+                .w_full(),
+            );
+
+        if !sp.status_message.is_empty() {
+            body = body.child(
+                el()
+                    .w_full()
+                    .padding(8.0)
+                    .radius(6.0)
+                    .fill(p.err_bg)
+                    .child(
+                        text(sp.status_message.clone())
+                            .font(f_small())
+                            .color(p.err)
+                            .wrap()
+                            .w_full(),
+                    ),
+            );
+        }
+
+        let offset_ns = sp.start_unix_nano.saturating_sub(tmin);
+        body = body.child(
+            col()
+                .w_full()
+                .pt(4.0)
+                .gap(1.0)
+                .child(meta_row("Duration", fmt_dur_ns(sp.duration_ns), p))
+                .child(meta_row("Start offset", format!("+{}", fmt_dur_ns(offset_ns)), p))
+                .child(meta_row("Start time", fmt_clock_ns(sp.start_unix_nano), p))
+                .child(meta_row("trace_id", sp.trace_id.clone(), p))
+                .child(meta_row("span_id", sp.span_id.clone(), p))
+                .child(meta_row(
+                    "Scope",
+                    if sp.scope_name.is_empty() {
+                        "-".to_string()
+                    } else {
+                        sp.scope_name.clone()
+                    },
+                    p,
+                )),
+        );
+
+        if !sp.parent_span_id.is_empty() {
+            let pid = sp.parent_span_id.clone();
+            let label = format!("Parent span {}", fit_str(&pid, 18));
+            body = body.child(
+                row().w_full().h(34.0).pt(2.0).items_center().child(
+                    btn("parent-btn", &label, p, false)
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| s.select_span(&pid, Some(tx))),
+                ),
+            );
+        }
+
+        body = body.child(kv_section(
+            "sec-attrs",
+            format!("Attributes ({})", sp.attributes.len()),
+            &sp.attributes,
+            p,
+        ));
+
+        if !sp.events.is_empty() {
+            let mut ev_col = col()
+                .w_full()
+                .gap(4.0)
+                .pt(6.0)
+                .child(
+                    text(format!("Events ({})", sp.events.len()))
+                        .font(f_sec())
+                        .color(p.accent),
+                );
+            for (ei, ev) in sp.events.iter().enumerate() {
+                let ev_off = ev.time_unix_nano.saturating_sub(sp.start_unix_nano);
+                let mut ev_box = col().w_full().gap(2.0).pt(2.0).child(
+                    text(format!("{}  (+{})", ev.name, fmt_dur_ns(ev_off)))
+                        .font(f_small_bold())
+                        .color(p.text)
+                        .wrap()
+                        .w_full(),
+                );
+                for a in &ev.attributes {
+                    ev_box = ev_box.child(
+                        row()
+                            .w_full()
+                            .pl(12.0)
+                            .items_start()
+                            .gap(8.0)
+                            .py(1.0)
+                            .child(
+                                text(a.key.clone())
+                                    .font(f_small())
+                                    .color(p.muted)
+                                    .wrap()
+                                    .max_lines(2)
+                                    .w(124.0)
+                                    .shrink(),
+                            )
+                            .child(
+                                text(a.value.clone())
+                                    .font(f_mono())
+                                    .color(p.text)
+                                    .wrap()
+                                    .max_lines(5)
+                                    .grow(1.0)
+                                    .shrink(),
+                            ),
+                    );
+                }
+                ev_col = ev_col.child(el().key(format!("ev-{ei}")).w_full().child(ev_box));
+            }
+            body = body.child(ev_col);
+        }
+
+        body = body.child(kv_section(
+            "sec-res",
+            format!("Resource attributes ({})", sp.resource_attrs.len()),
+            &sp.resource_attrs,
+            p,
+        ));
+    } else {
+        body = body.child(
+            text("Select a span to inspect it")
+                .font(f_small())
+                .color(p.muted)
+                .wrap()
+                .w_full(),
+        );
+    }
+
+    col()
+        .key("inspector-scroll")
+        .w(410.0)
+        .h_full()
+        .fill(p.card)
+        .border(1.0, p.border)
+        .radius(8.0)
+        .clip_rounded(8.0)
+        .scroll(ScrollSpec::default())
+        .child(body)
+}
+
+// ---------------- Waterfall ----------------
+
+fn col_grip(key: &str, p: Pal, auto_name_w: f32) -> El {
+    el()
+        .key(key.to_string())
+        .w(10.0)
+        .h(28.0)
+        .center()
+        .cursor(Cursor::ResizeEw)
+        .hit_slop(2.0)
+        .child(el().w(2.0).h(16.0).radius(1.0).fill(p.border))
+        .on_drag(move |s: &mut AppState, d: &mut Drag, tx: &mut Tx| match d.phase {
+            Phase::Down => {
+                if d.clicks >= 2 {
+                    s.col_width_reset();
+                } else {
+                    s.col_drag_start(auto_name_w);
+                }
+                tx.instant();
+            }
+            Phase::Move => {
+                s.col_drag_move(d.dx);
+                tx.instant();
+            }
+            _ => {}
+        })
+        .on_double_press(|s: &mut AppState, tx: &mut Tx| {
+            s.col_width_reset();
+            tx.instant();
+        })
+}
+
+struct WfCols {
+    is_auto: bool,
+    cur_name_w: f32,
+    track_auto_w: f32,
+    dur_col_w: f32,
+}
+
+impl WfCols {
+    fn name(&self, base: El) -> El {
+        if self.is_auto {
+            base.grow(1.0).min_w(140.0)
+        } else {
+            base.w(self.cur_name_w)
+        }
+    }
+
+    fn track(&self, base: El) -> El {
+        if self.is_auto {
+            base.w(self.track_auto_w)
+        } else {
+            base.grow(1.0).min_w(80.0)
+        }
+    }
+}
+
+fn waterfall_row(
+    s: &AppState,
+    sp: &Arc<Span>,
+    item: &RowItem,
+    p: Pal,
+    tmin: u64,
+    tdur: u64,
+    cols: &WfCols,
+    auto_name_w: f32,
+) -> El {
+    let sid = sp.span_id.clone();
+    let tw_sid = sid.clone();
+    let is_sel = !s.selected_span.is_empty() && sp.span_id == s.selected_span;
+
+    let mut name_row = row()
+        .key("wf-row-name")
+        .h(26.0)
+        .items_center()
+        .pl(4.0 + item.depth as f32 * 14.0)
+        .pr(8.0)
+        .gap(6.0);
+
+    if item.has_children {
+        name_row = name_row.child(
+            el()
+                .key(format!("wf-tw-{tw_sid}"))
+                .size(20.0, 24.0)
+                .center()
+                .radius(4.0)
+                .hover_fill(p.hover)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut AppState, _tx: &mut Tx| s.toggle_collapse(&tw_sid))
+                .child(
+                    text(if item.collapsed { "▸" } else { "▾" })
+                        .font(f_mono())
+                        .color(p.muted),
+                ),
+        );
+    } else {
+        name_row = name_row.child(el().w(20.0));
+    }
+
+    name_row = name_row.child(
+        text(sp.name.clone())
+            .font(f_body())
+            .color(p.text)
+            .truncate()
+            .shrink(),
+    );
+
+    if item.collapsed {
+        name_row = name_row.child(
+            text(format!("+{} hidden", item.hidden))
+                .font(f_small())
+                .color(p.accent)
+                .truncate()
+                .shrink(),
+        );
+    } else if sp.is_error() {
+        name_row = name_row.child(
+            el()
+                .px(5.0)
+                .py(1.0)
+                .radius(4.0)
+                .fill(p.err_bg)
+                .child(text("ERROR").font(TextStyle::new(10.5, 700.0)).color(p.err)),
+        );
+    }
+
+    name_row = name_row.child(
+        text(sp.service_name.clone())
+            .font(f_small())
+            .color(p.muted)
+            .truncate()
+            .max_w(150.0)
+            .shrink(),
+    );
+
+    let off_ratio = if tdur > 0 {
+        (sp.start_unix_nano.saturating_sub(tmin) as f64 / tdur as f64).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let w_ratio = if tdur > 0 {
+        (sp.duration_ns as f64 / tdur as f64).clamp(0.0, 1.0 - off_ratio as f64) as f32
+    } else {
+        1.0
+    };
+    let bar_col = if sp.is_error() { p.err_bar } else { p.bar };
+
+    let mut track_inner = el().w_full().h(18.0).radius(3.0).fill(p.track).child(
+        el()
+            .absolute_frac(off_ratio, 0.22)
+            .w_frac(w_ratio)
+            .h_frac(0.56)
+            .min_w(3.0)
+            .radius(2.5)
+            .fill(bar_col),
+    );
+    for ev in &sp.events {
+        let ev_off = if tdur > 0 {
+            (ev.time_unix_nano.saturating_sub(tmin) as f64 / tdur as f64).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        track_inner = track_inner.child(
+            el()
+                .absolute_frac(ev_off, 0.16)
+                .w(1.5)
+                .h_frac(0.68)
+                .fill(p.text.alpha(0.55)),
+        );
+    }
+
+    let track_wrap = cols.track(el().h(24.0).px(6.0).items_center().child(track_inner));
+
+    row()
+        .w_full()
+        .h(34.0)
+        .mb(2.0)
+        .pl(6.0)
+        .pr(8.0)
+        .items_center()
+        .radius(5.0)
+        .fill(if is_sel { p.sel } else { p.card })
+        .hover_fill(if is_sel { p.sel } else { p.hover })
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut AppState, tx: &mut Tx| s.select_span(&sid, Some(tx)))
+        .child(cols.name(name_row))
+        .child(col_grip("col-grip-row", p, auto_name_w))
+        .child(track_wrap)
+        .child(
+            el()
+                .w(cols.dur_col_w)
+                .h(22.0)
+                .pr(8.0)
+                .items_center()
+                .child(
+                    text(fmt_dur_ns(sp.duration_ns))
+                        .font(f_mono())
+                        .color(p.text)
+                        .align(Align::End)
+                        .w_full()
+                        .truncate(),
+                ),
+        )
+}
+
+fn draw_waterfall(
+    s: &AppState,
+    p: Pal,
+    trace_spans: Arc<Vec<Arc<Span>>>,
+    window_w: f32,
+    tmin: u64,
+    tmax: u64,
+) -> El {
+    let tdur = tmax.saturating_sub(tmin);
+    let rows = s.trace_rows(&trace_spans, true);
+
+    let track_auto_w: f32 = 220.0;
+    let dur_col_w: f32 = 88.0;
+    let split_w: f32 = 10.0;
+    let eff_wf_w = if s.wf_card_w > 0.0 {
+        s.wf_card_w
+    } else {
+        window_w - 450.0
+    };
+    // Exact header content width inside card border (2) and row horizontal padding (6 + 8 = 14).
+    let row_inner_w = (eff_wf_w - 2.0 - 14.0).max(340.0);
+    let auto_name_w = (row_inner_w - track_auto_w - dur_col_w - split_w).max(140.0);
+    let max_name_w = (row_inner_w - dur_col_w - split_w - 120.0).max(180.0);
+    let is_auto = s.span_col_w < 0.0;
+    let cur_name_w = if is_auto {
+        auto_name_w
+    } else {
+        s.span_col_w.clamp(140.0, max_name_w)
+    };
+
+    let cols = WfCols {
+        is_auto,
+        cur_name_w,
+        track_auto_w,
+        dur_col_w,
+    };
+
+    let head = row()
+        .key("wf-head")
+        .w_full()
+        .h(34.0)
+        .pl(6.0)
+        .pr(8.0)
+        .items_center()
+        .child(cols.name(
+            row()
+                .key("wf-head-name")
+                .h(26.0)
+                .items_center()
+                .pl(4.0)
+                .pr(8.0)
+                .child(text("Span").font(f_small()).color(p.muted).truncate()),
+        ))
+        .child(col_grip("wf-col-split", p, auto_name_w))
+        .child(cols.track(
+            row()
+                .h(26.0)
+                .px(6.0)
+                .items_center()
+                .justify_center()
+                .child(
+                    text("Timeline")
+                        .font(f_small())
+                        .color(p.muted)
+                        .align(Align::Center)
+                        .w_full()
+                        .truncate(),
+                ),
+        ))
+        .child(
+            el()
+                .w(dur_col_w)
+                .h(26.0)
+                .pr(8.0)
+                .items_center()
+                .child(
+                    text("Duration")
+                        .font(f_small())
+                        .color(p.muted)
+                        .align(Align::End)
+                        .w_full()
+                        .truncate(),
+                ),
+        );
+
+    let t_spans_for_key = Arc::clone(&trace_spans);
+    let t_spans_for_build = trace_spans;
+    let items_for_key = Arc::clone(&rows);
+    let items_for_build = rows;
+    let n_rows = items_for_build.len();
+    let row_version = (
+        s.selected_span.clone(),
+        s.collapse_version,
+        cur_name_w.to_bits(),
+        s.rev,
+    );
+
+    let list = col()
+        .key("wf-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .virtual_rows_version(row_version)
+        .virtual_rows(
+            n_rows,
+            36.0,
+            move |_: &AppState, i: usize| -> Cow<'_, str> {
+                let item = &items_for_key[i];
+                Cow::Owned(format!("wf-row-{}", t_spans_for_key[item.ix].span_id))
+            },
+            move |s: &AppState, i: usize| {
+                let item = &items_for_build[i];
+                let sp = &t_spans_for_build[item.ix];
+                waterfall_row(s, sp, item, p, tmin, tdur, &cols, auto_name_w)
+            },
+        );
+
+    col()
+        .key("wf-col")
+        .on_layout(|s: &mut AppState, r: [f32; 4]| {
+            if (s.wf_card_w - r[2]).abs() > 0.5 {
+                s.wf_card_w = r[2];
+            }
+        })
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .h_full()
+        .fill(p.card)
+        .border(1.0, p.border)
+        .radius(8.0)
+        .clip_rounded(8.0)
+        .child(head)
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(list)
+}
+
+// ---------------- Service map ----------------
+
+fn draw_map_zoom_controls(prefix: &str, s: &AppState, p: Pal) -> El {
+    row()
+        .key(format!("{prefix}-zoom-row"))
+        .h(30.0)
+        .gap(6.0)
+        .items_center()
+        .child(
+            btn(format!("{prefix}-z-out"), "−", p, false)
+                .w(32.0)
+                .px(0.0)
+                .on_press(|s: &mut AppState| s.zoom_out()),
+        )
+        .child(
+            el()
+                .w(52.0)
+                .h(28.0)
+                .center()
+                .radius(5.0)
+                .fill(p.pill)
+                .child(
+                    text(format!("{}%", (s.map_zoom * 100.0).round() as i32))
+                        .font(f_mono())
+                        .color(p.text),
+                ),
+        )
+        .child(
+            btn(format!("{prefix}-z-in"), "+", p, false)
+                .w(32.0)
+                .px(0.0)
+                .on_press(|s: &mut AppState| s.zoom_in()),
+        )
+        .child(
+            btn(format!("{prefix}-z-reset"), "Reset", p, false)
+                .on_press(|s: &mut AppState| s.zoom_reset()),
+        )
+}
+
+fn map_pan_drag(s: &mut AppState, d: &mut Drag, tx: &mut Tx) {
+    match d.phase {
+        Phase::Down => {
+            s.map_drag_base_x = s.map_pan_x;
+            s.map_drag_base_y = s.map_pan_y;
+        }
+        Phase::Move | Phase::Up => {
+            s.map_pan_x = s.map_drag_base_x + d.dx;
+            s.map_pan_y = s.map_drag_base_y + d.dy;
+            tx.instant();
+        }
+    }
+}
+
+fn map_wheel(s: &mut AppState, ev: WheelEvent, tx: &mut Tx) -> bool {
+    if ev.mods.cmd || ev.mods.ctrl {
+        if ev.dy < 0.0 {
+            s.zoom_in();
+        } else if ev.dy > 0.0 {
+            s.zoom_out();
+        }
+    } else {
+        s.map_pan_x += ev.dx;
+        s.map_pan_y += ev.dy;
+    }
+    tx.instant();
+    true
+}
+
+fn edges_canvas(
+    layout: &MapLayout,
+    zoom: f32,
+    sel_key: &str,
+    p: Pal,
+    key: String,
+) -> El {
+    let z = zoom;
+    let mut shape = Shape::new();
+    for e in &layout.edges {
+        let g = edge_geom(*e, &layout.nodes, z);
+        let src_sel = layout.nodes[e.src_nix].key == sel_key && !sel_key.is_empty();
+        let dst_sel = layout.nodes[e.dst_nix].key == sel_key && !sel_key.is_empty();
+        let col = if e.err_count > 0 {
+            p.line_err
+        } else if src_sel || dst_sel {
+            p.accent
+        } else {
+            p.line_normal
+        };
+        let t = (2.4 * z).max(2.0);
+        let dir = if g.x2 >= g.x1 { 1.0 } else { -1.0 };
+        let tip_x = g.x2 - dir * (2.0 * z);
+        shape = shape.stroke(
+            vec![[g.x1, g.y1], [g.mx, g.y1], [g.mx, g.y2], [tip_x, g.y2]],
+            t,
+            col,
+        );
+        let ah = 8.0 * z.max(0.8);
+        let aw = 5.0 * z.max(0.8);
+        shape = shape.fill(
+            vec![
+                [g.x2 - dir * (1.0 * z), g.y2],
+                [g.x2 - dir * ah, g.y2 - aw],
+                [g.x2 - dir * ah, g.y2 + aw],
+            ],
+            col,
+        );
+    }
+    canvas(shape).key(key).absolute(0.0, 0.0).w_full().h_full()
+}
+
+fn map_node_el(
+    prefix: &str,
+    idx: usize,
+    n: &MapNodeBox,
+    is_sel: bool,
+    p: Pal,
+    z: f32,
+) -> El {
+    let key_name = n.key.clone();
+    let bcol = if is_sel { p.accent } else { p.border };
+    let bw = if is_sel {
+        (2.2 * z).max(2.0)
+    } else {
+        (1.3 * z).max(1.0)
+    };
+    let sub = if n.is_client {
+        format!("{} requests", n.span_count)
+    } else if n.err_count > 0 {
+        format!("{} · {} · {} err", plural_spans(n.span_count), fmt_dur_compact(n.avg_ns), n.err_count)
+    } else {
+        format!("{} · {} avg", plural_spans(n.span_count), fmt_dur_compact(n.avg_ns))
+    };
+    let sub_col = if n.err_count > 0 && !n.is_client {
+        p.err
+    } else {
+        p.muted
+    };
+
+    el()
+        .key(format!("{prefix}-node-{idx}"))
+        .absolute(n.x, n.y)
+        .size(n.w, n.h)
+        .radius((9.0 * z).max(5.0))
+        .fill(if is_sel { p.sel_card_bg } else { p.card })
+        .border(bw, bcol)
+        .hover_fill(if is_sel { p.sel } else { p.hover })
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut AppState, _tx: &mut Tx| {
+            s.selected_map_svc = key_name.clone();
+        })
+        .on_drag(map_pan_drag)
+        .child(
+            el()
+                .absolute(7.0 * z, 10.0 * z)
+                .size((4.2 * z).max(3.0), (n.h - 20.0 * z).max(10.0))
+                .radius(2.0 * z)
+                .fill(Color::srgb(svc_accent_rgb(&n.name))),
+        )
+        .child(
+            col()
+                .w_full()
+                .h_full()
+                .pl(17.0 * z)
+                .pr(8.0 * z)
+                .justify_center()
+                .gap(3.0 * z)
+                .child(
+                    text(n.name.clone())
+                        .font(TextStyle::new((13.5 * z).max(11.5), 600.0))
+                        .color(p.text)
+                        .truncate()
+                        .w_full(),
+                )
+                .child(
+                    text(sub)
+                        .font(TextStyle::new((11.0 * z).max(9.8), 400.0))
+                        .color(sub_col)
+                        .truncate()
+                        .w_full(),
+                ),
+        )
+}
+
+fn find_map_sel_node(
+    layout: &[MapNodeBox],
+    sel_key: &str,
+    preferred_svc: &str,
+) -> Option<usize> {
+    if !sel_key.is_empty() {
+        if let Some(i) = layout.iter().position(|n| n.key == sel_key) {
+            return Some(i);
+        }
+    }
+    if !preferred_svc.is_empty() {
+        if let Some(i) = layout.iter().position(|n| n.key == preferred_svc) {
+            return Some(i);
+        }
+    }
+    let mut best: Option<usize> = None;
+    for (i, n) in layout.iter().enumerate() {
+        if !n.is_client {
+            match best {
+                None => best = Some(i),
+                Some(b) if n.span_count > layout[b].span_count => best = Some(i),
+                _ => {}
+            }
+        }
+    }
+    best.or_else(|| if layout.is_empty() { None } else { Some(0) })
+}
+
+fn draw_map_side_panel(
+    s: &AppState,
+    p: Pal,
+    layout: &MapLayout,
+    scope_spans: &Arc<Vec<Arc<Span>>>,
+    preferred_svc: &str,
+    prefix: &str,
+) -> El {
+    let sel_ix = find_map_sel_node(&layout.nodes, &s.selected_map_svc, preferred_svc);
+    let has_explicit = !s.selected_map_svc.is_empty();
+    let mut body = col().w_full().h_fit().padding(10.0).gap(5.0);
+
+    if let Some(ix) = sel_ix {
+        let n = &layout.nodes[ix];
+        body = body.child(
+            text(n.name.clone())
+                .font(f_bold())
+                .color(p.text)
+                .wrap()
+                .w_full(),
+        );
+        if n.is_client {
+            body = body.child(
+                text("Entry point into traced services")
+                    .font(f_small())
+                    .color(p.muted)
+                    .wrap()
+                    .w_full(),
+            );
+        } else {
+            body = body
+                .child(
+                    text(format!("Spans {} · Errors {}", n.span_count, n.err_count))
+                        .font(f_small())
+                        .color(p.muted)
+                        .wrap()
+                        .w_full(),
+                )
+                .child(
+                    text(format!(
+                        "Avg {} · p95 {}",
+                        fmt_dur_ns(n.avg_ns),
+                        fmt_dur_ns(n.p95_ns)
+                    ))
+                    .font(f_mono())
+                    .color(p.muted)
+                    .wrap()
+                    .w_full(),
+                );
+        }
+
+        body = body.child(
+            text(format!("Spans ({})", n.span_ixs.len()))
+                .font(f_small())
+                .color(p.muted)
+                .pt(4.0),
+        );
+
+        let lim = n.span_ixs.len().min(50);
+        for k in 0..lim {
+            let si = n.span_ixs[k];
+            if si < scope_spans.len() {
+                let sp = &scope_spans[si];
+                let sid = sp.span_id.clone();
+                let is_cur = !s.selected_span.is_empty() && sp.span_id == s.selected_span;
+                body = body.child(
+                    el()
+                        .key(format!("map-sp-item-{k}"))
+                        .w_full()
+                        .h(28.0)
+                        .px(8.0)
+                        .radius(5.0)
+                        .fill(if is_cur { p.sel_card_bg } else { p.pill })
+                        .hover_fill(if is_cur { p.sel } else { p.hover })
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| s.pick_map_span(&sid, Some(tx)))
+                        .child(
+                            row()
+                                .w_full()
+                                .h_full()
+                                .gap(6.0)
+                                .items_center()
+                                .child(
+                                    text(sp.name.clone())
+                                        .font(f_mono())
+                                        .color(p.text)
+                                        .truncate()
+                                        .grow(1.0)
+                                        .shrink(),
+                                )
+                                .child(
+                                    text(fmt_dur_ns(sp.duration_ns))
+                                        .font(f_mono())
+                                        .color(if sp.is_error() { p.err } else { p.muted }),
+                                ),
+                        ),
+                );
+            }
+        }
+    } else {
+        body = body.child(
+            text("Select a service in the map")
+                .font(f_small())
+                .color(p.muted)
+                .wrap()
+                .w_full(),
+        );
+    }
+
+    col()
+        .key(format!("{prefix}-map-side"))
+        .w(260.0)
+        .h_full()
+        .fill(p.card)
+        .border(if has_explicit { 1.6 } else { 1.0 }, if has_explicit { p.accent } else { p.border })
+        .radius(8.0)
+        .clip_rounded(8.0)
+        .scroll(ScrollSpec::default())
+        .child(body)
+}
+
+fn draw_map_body(
+    s: &AppState,
+    p: Pal,
+    scope_spans: Arc<Vec<Arc<Span>>>,
+    preferred_svc: &str,
+    fixed_h: Option<f32>,
+    prefix: &str,
+) -> El {
+    let layout = compute_map_layout(&scope_spans, s.map_zoom, s.map_pan_x, s.map_pan_y);
+    let sel_key = s.selected_map_svc.clone();
+    let z = s.map_zoom;
+
+    let mut viewport = el()
+        .key(format!("{prefix}-map-canvas"))
+        .grow(1.0)
+        .h_full()
+        .fill(p.map_bg)
+        .radius(6.0)
+        .border(1.0, p.border)
+        .clip_rounded(6.0)
+        .cursor(Cursor::Grab)
+        .on_layout(|s: &mut AppState, r: [f32; 4]| {
+            if (s.map_view_w - r[2]).abs() > 0.5 || (s.map_view_h - r[3]).abs() > 0.5 {
+                s.map_view_w = r[2];
+                s.map_view_h = r[3];
+            }
+        })
+        .on_drag(map_pan_drag)
+        .on_wheel(map_wheel);
+
+    viewport = viewport.child(edges_canvas(
+        &layout,
+        z,
+        &sel_key,
+        p,
+        format!("{prefix}-edges"),
+    ));
+
+    // Edge count pills above lines, below nodes.
+    for (ei, e) in layout.edges.iter().enumerate() {
+        let g = edge_geom(*e, &layout.nodes, z);
+        let lbl = format!("{}", e.count);
+        let pw = ((lbl.len() as f32 * 7.2 + 16.0) * z).max(30.0 * z);
+        viewport = viewport.child(
+            el()
+                .key(format!("{prefix}-pill-{ei}"))
+                .absolute(g.mx - pw * 0.5, g.my - 12.0 * z)
+                .size(pw, (24.0 * z).max(20.0))
+                .radius((12.0 * z).max(8.0))
+                .fill(p.pill_fill)
+                .border((1.2 * z).max(1.0), if e.err_count > 0 { p.line_err } else { p.pill_stroke })
+                .center()
+                .child(
+                    text(lbl)
+                        .font(TextStyle::new((11.5 * z).max(10.0), 600.0))
+                        .color(if e.err_count > 0 { p.err } else { p.text }),
+                ),
+        );
+    }
+
+    for (ni, n) in layout.nodes.iter().enumerate() {
+        let is_sel = !sel_key.is_empty() && n.key == sel_key;
+        if is_sel {
+            viewport = viewport.child(
+                el()
+                    .key(format!("{prefix}-glow-{ni}"))
+                    .absolute(n.x - 4.5 * z, n.y - 4.5 * z)
+                    .size(n.w + 9.0 * z, n.h + 9.0 * z)
+                    .radius((12.0 * z).max(6.0))
+                    .fill(p.accent.alpha(0.16))
+                    .border((1.5 * z).max(1.2), p.accent.alpha(0.7)),
+            );
+        }
+        viewport = viewport.child(map_node_el(prefix, ni, n, is_sel, p, z));
+    }
+
+    if layout.nodes.is_empty() {
+        viewport = viewport.child(
+            text("No spans in this view")
+                .font(f_body())
+                .color(p.muted)
+                .absolute(24.0, 24.0),
+        );
+    }
+
+    let mut r = row().w_full().gap(8.0).child(viewport);
+    if let Some(h) = fixed_h {
+        r = r.h(h);
+    } else {
+        r = r.grow(1.0).min_h(0.0);
+    }
+    r.child(draw_map_side_panel(
+        s,
+        p,
+        &layout,
+        &scope_spans,
+        preferred_svc,
+        prefix,
+    ))
+}
+
+fn draw_trace_map_card(s: &AppState, p: Pal, trace_spans: Arc<Vec<Arc<Span>>>) -> El {
+    let is_map_only = s.trace_view == TraceView::Map;
+    let body_h: Option<f32> = if is_map_only { None } else { Some(256.0) };
+    let root_svc = root_service_name(&trace_spans);
+
+    let card = col()
+        .key("trace-map-card")
+        .px(14.0)
+        .py(10.0)
+        .gap(6.0)
+        .fill(p.card)
+        .border(1.0, p.border)
+        .radius(8.0)
+        .clip_rounded(8.0)
+        .child(
+            row()
+                .w_full()
+                .h(32.0)
+                .gap(10.0)
+                .items_center()
+                .child(text("Trace service map").font(f_bold()).color(p.text))
+                .child(
+                    text("labels = calls (red = errors) · click node · drag to pan")
+                        .font(f_small())
+                        .color(p.muted)
+                        .truncate()
+                        .shrink(),
+                )
+                .child(spacer())
+                .child(draw_map_zoom_controls("trace", s, p)),
+        )
+        .child(draw_map_body(
+            s,
+            p,
+            trace_spans,
+            &root_svc,
+            body_h,
+            "trace-map",
+        ));
+
+    if is_map_only {
+        card.mx(14.0)
+            .my(4.0)
+            .grow(1.0)
+            .min_h(0.0)
+            .h_full()
+    } else {
+        // Inner height: header 32 + gap 6 + body 256 + vertical padding 20 = 314.
+        card.mx(14.0).mt(4.0).mb(2.0).h(314.0)
+    }
+}
+
+// ---------------- Screens ----------------
+
+fn draw_trace_detail(s: &AppState, p: Pal, cx: &Cx<AppState>) -> El {
+    let trace_spans = Arc::new(trace_spans_of(&s.spans, &s.trace_id));
+    let err_c = trace_err_count(&trace_spans);
+    let tmin = trace_min_start(&trace_spans);
+    let tmax = trace_max_end(&trace_spans);
+    let tdur = tmax.saturating_sub(tmin);
+    let root_id = default_root_span(&trace_spans).unwrap_or_default();
+    let root_name = trace_spans
+        .iter()
+        .find(|sp| sp.span_id == root_id)
+        .map(|sp| sp.name.clone())
+        .unwrap_or_else(|| "Trace".to_string());
+
+    let mut toolbar = row()
+        .w_full()
+        .h(42.0)
+        .px(14.0)
+        .pt(4.0)
+        .gap(8.0)
+        .items_center()
+        .child(btn("back-btn", "← All traces", p, false).on_press(|s: &mut AppState| s.back()))
+        .child(
+            text(root_name)
+                .font(f_title())
+                .color(p.text)
+                .truncate()
+                .shrink()
+                .max_w(380.0),
+        );
+
+    if err_c > 0 {
+        toolbar = toolbar.child(text(format!("{err_c} error span(s)")).font(f_small_bold()).color(p.err));
+    }
+
+    toolbar = toolbar
+        .child(spacer())
+        .child(
+            btn("tv-map", "Map", p, s.trace_view == TraceView::Map)
+                .on_press(|s: &mut AppState| s.set_trace_view(TraceView::Map)),
+        )
+        .child(
+            btn("tv-wf", "Waterfall", p, s.trace_view == TraceView::Waterfall)
+                .on_press(|s: &mut AppState| s.set_trace_view(TraceView::Waterfall)),
+        )
+        .child(
+            btn("tv-both", "Both", p, s.trace_view == TraceView::Both)
+                .on_press(|s: &mut AppState| s.set_trace_view(TraceView::Both)),
+        );
+
+    if s.trace_view != TraceView::Map {
+        toolbar = toolbar
+            .child(
+                btn("expand-btn", "Expand all", p, false)
+                    .on_press(|s: &mut AppState| s.expand_all()),
+            )
+            .child(
+                btn("collapse-btn", "Collapse all", p, false)
+                    .on_press(|s: &mut AppState| s.collapse_all()),
+            );
+    }
+
+    let meta = row()
+        .w_full()
+        .h(26.0)
+        .px(16.0)
+        .gap(14.0)
+        .items_center()
+        .child(text(s.trace_id.clone()).font(f_mono()).color(p.muted).truncate().shrink())
+        .child(spacer())
+        .child(text(plural_spans(trace_spans.len())).font(f_small()).color(p.muted))
+        .child(text(format!("start {}", fmt_clock_ns(tmin))).font(f_small()).color(p.muted))
+        .child(text(format!("duration {}", fmt_dur_ns(tdur))).font(f_small()).color(p.muted));
+
+    let mut root = col()
+        .key("trace-detail-root")
+        .w_full()
+        .h_full()
+        .gap(2.0)
+        .fill(p.bg)
+        .child(toolbar)
+        .child(meta);
+
+    if s.trace_view == TraceView::Map || s.trace_view == TraceView::Both {
+        root = root.child(draw_trace_map_card(s, p, Arc::clone(&trace_spans)));
+    }
+
+    if s.trace_view == TraceView::Waterfall || s.trace_view == TraceView::Both {
+        root = root.child(
+            row()
+                .key("wf-inspector-split")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(14.0)
+                .pt(4.0)
+                .pb(12.0)
+                .gap(10.0)
+                .child(draw_waterfall(
+                    s,
+                    p,
+                    Arc::clone(&trace_spans),
+                    cx.window_width(),
+                    tmin,
+                    tmax,
+                ))
+                .child(draw_span_inspector(s, p, trace_spans.as_slice(), tmin)),
+        );
+    }
+
+    root
+}
+
+fn draw_global_map_view(s: &AppState, p: Pal) -> El {
+    let scope = Arc::new(s.spans.as_ref().clone());
+    col()
+        .key("global-map-root")
+        .w_full()
+        .h_full()
+        .px(14.0)
+        .pt(4.0)
+        .pb(14.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .h(38.0)
+                .gap(10.0)
+                .items_center()
+                .child(btn("back-btn", "← All traces", p, false).on_press(|s: &mut AppState| s.back()))
+                .child(text("Service map").font(f_title()).color(p.text))
+                .child(text("all traces").font(f_small()).color(p.muted))
+                .child(spacer())
+                .child(draw_map_zoom_controls("global", s, p)),
+        )
+        .child(
+            col()
+                .key("gmap-card")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .padding(10.0)
+                .radius(8.0)
+                .fill(p.card)
+                .border(1.0, p.border)
+                .clip_rounded(8.0)
+                .child(draw_map_body(
+                    s,
+                    p,
+                    scope,
+                    "",
+                    None,
+                    "global-map",
+                )),
+        )
+}
+
+pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    let p = palette_for(s.light_mode);
+    let traces_count = {
+        let mut ids = std::collections::HashSet::with_capacity(256);
+        for sp in s.spans.iter() {
+            ids.insert(sp.trace_id.as_str());
+        }
+        ids.len()
+    };
+
+    let mut root = col()
+        .key("native-root")
+        .w_full()
+        .h_full()
+        .fill(p.bg)
+        .child(draw_top_header(s, p, traces_count));
+
+    match s.screen {
+        AppScreen::List => {
+            let matching = s.filtered_summaries().len();
+            root = root.child(draw_filter_bar(s, p, matching));
+            root = root.child(draw_trace_list(s, p));
+        }
+        AppScreen::Trace => {
+            root = root.child(draw_trace_detail(s, p, cx));
+        }
+        AppScreen::GlobalMap => {
+            root = root.child(draw_global_map_view(s, p));
+        }
+    }
+    root
+}
+
+pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match &ev.key {
+        Key::Escape => {
+            if s.screen != AppScreen::List {
+                s.back();
+                tx.instant();
+                true
+            } else {
+                false
+            }
+        }
+        Key::Text(ch) if ch == "/" && s.screen == AppScreen::List && tx.focused().is_none() => {
+            tx.focus("main-search-field", true);
+            true
+        }
+        _ => false,
+    }
+}
+
+// ---------------- Demo scenes for headless snapshots ----------------
+
+pub fn demo_spans() -> Vec<Span> {
+    let base = 1_786_000_000_000_000_000u64; // 2026-08 realistic epoch ns
+    let mut out = Vec::new();
+
+    let mut mk = |tid: &str, sid: &str, pid: &str, name: &str, svc: &str, scope: &str, kind: i32, off_ms: u64, dur_ms: u64, status: i32, msg: &str| {
+        let start = base + off_ms * 1_000_000;
+        let end = start + dur_ms * 1_000_000;
+        let mut sp = Span::new(
+            svc,
+            scope,
+            vec![
+                Attr { key: "service.name".into(), value: svc.into() },
+                Attr { key: "service.version".into(), value: "1.42.0".into() },
+                Attr { key: "deployment.environment".into(), value: "production".into() },
+            ],
+            tid,
+            sid,
+            pid,
+            name,
+            start,
+            end,
+        );
+        sp.kind = kind;
+        sp.status_code = status;
+        sp.status_message = msg.to_string();
+        out.push(sp);
+    };
+
+    // Trace 1: checkout with error downstream
+    let t1 = "4bf92f3577b34da6a3ce929d0e0e4736";
+    mk(t1, "1111111111111101", "", "POST /checkout", "frontend", "http-server", 2, 0, 342, 2, "upstream payment declined");
+    mk(t1, "1111111111111102", "1111111111111101", "auth.verify", "auth-svc", "otel-rs", 3, 4, 28, 1, "");
+    mk(t1, "1111111111111103", "1111111111111101", "checkout.process", "checkout-api", "checkout-lib", 1, 36, 292, 2, "payment failed");
+    mk(t1, "1111111111111104", "1111111111111103", "inventory.reserve", "inventory-svc", "inventory-sdk", 3, 44, 46, 1, "");
+    mk(t1, "1111111111111105", "1111111111111104", "SELECT inventory", "postgres-db", "sqlx", 3, 51, 29, 1, "");
+    mk(t1, "1111111111111106", "1111111111111103", "cache.get cart", "redis-cache", "redis-client", 3, 96, 6, 0, "");
+    mk(t1, "1111111111111107", "1111111111111103", "payment.charge", "payment-svc", "payments", 3, 110, 164, 2, "card declined: insufficient funds");
+    mk(t1, "1111111111111108", "1111111111111107", "stripe.charges.create", "payment-svc", "stripe-sdk", 3, 114, 152, 2, "insufficient_funds");
+    mk(t1, "1111111111111109", "1111111111111103", "notify.shipment", "notification-svc", "messaging", 4, 282, 32, 1, "");
+
+    // Trace 2: healthy order fetch
+    let t2 = "6c91a8e2f3d44b19a5e70d18b2c4f901";
+    mk(t2, "2222222222222201", "", "GET /api/orders/{id}", "api-gateway", "axum", 2, 900, 58, 1, "");
+    mk(t2, "2222222222222202", "2222222222222201", "orders.get", "checkout-api", "otel-rs", 1, 908, 42, 1, "");
+    mk(t2, "2222222222222203", "2222222222222202", "SELECT orders", "postgres-db", "sqlx", 3, 916, 26, 1, "");
+    mk(t2, "2222222222222204", "2222222222222202", "cache.get order", "redis-cache", "redis-client", 3, 946, 3, 1, "");
+
+    // Trace 3, 4, 5: extra traffic variety
+    let t3 = "8d02b9c3a4e55c2ab6f81e29c3d5a012";
+    mk(t3, "3333333333333301", "", "GET /healthz", "frontend", "http-server", 2, 2100, 3, 1, "");
+
+    let t4 = "9e13ca4db5f66d3bc7a92f3ad4e6b123";
+    mk(t4, "4444444444444401", "", "consumer.orders", "notification-svc", "messaging", 5, 3200, 128, 1, "");
+    mk(t4, "4444444444444402", "4444444444444401", "email.send", "email-svc", "mailer", 3, 3225, 88, 1, "");
+
+    let t5 = "af24db5ec6076e4cd8b03a4be5f7c234";
+    mk(t5, "5555555555555501", "", "POST /refund", "frontend", "http-server", 2, 4900, 210, 2, "refund window expired");
+    mk(t5, "5555555555555502", "5555555555555501", "refund.issue", "payment-svc", "payments", 3, 4920, 180, 2, "refund window expired");
+
+    // Decorate key spans with attributes and events
+    for sp in &mut out {
+        if sp.span_id == "1111111111111101" {
+            sp.attributes = vec![
+                Attr { key: "http.method".into(), value: "POST".into() },
+                Attr { key: "url.path".into(), value: "/checkout".into() },
+                Attr { key: "http.status_code".into(), value: "502".into() },
+                Attr { key: "client.address".into(), value: "10.244.1.28".into() },
+                Attr { key: "user_agent.original".into(), value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)".into() },
+            ];
+        } else if sp.span_id == "1111111111111107" {
+            sp.attributes = vec![
+                Attr { key: "rpc.service".into(), value: "PaymentService".into() },
+                Attr { key: "rpc.method".into(), value: "Charge".into() },
+                Attr { key: "payment.amount".into(), value: "149.99".into() },
+                Attr { key: "payment.currency".into(), value: "USD".into() },
+                Attr { key: "card.brand".into(), value: "visa".into() },
+                Attr { key: "error.type".into(), value: "card_declined".into() },
+            ];
+            sp.events = vec![
+                SpanEvent {
+                    name: "payment.retry".into(),
+                    time_unix_nano: sp.start_unix_nano + 40_000_000,
+                    attributes: vec![Attr { key: "attempt".into(), value: "1".into() }],
+                },
+                SpanEvent {
+                    name: "exception".into(),
+                    time_unix_nano: sp.start_unix_nano + 158_000_000,
+                    attributes: vec![
+                        Attr { key: "exception.type".into(), value: "CardDeclinedError".into() },
+                        Attr { key: "exception.message".into(), value: "insufficient funds on card ending 4242".into() },
+                    ],
+                },
+            ];
+        } else if sp.span_id == "1111111111111105" || sp.span_id == "2222222222222203" {
+            sp.attributes = vec![
+                Attr { key: "db.system".into(), value: "postgresql".into() },
+                Attr { key: "db.operation.name".into(), value: "SELECT".into() },
+                Attr { key: "db.namespace".into(), value: "shop_production".into() },
+            ];
+        }
+    }
+    out
+}
+
+fn seed_demo(s: &mut AppState) {
+    let demo = demo_spans();
+    if let Ok(mut st) = s.store.lock() {
+        st.add_all(demo);
+    }
+    s.refresh_from_store();
+}
+
+fn scene_trace0(s: &mut AppState) {
+    seed_demo(s);
+    let t1 = "4bf92f3577b34da6a3ce929d0e0e4736";
+    s.open_trace(t1);
+    s.live = false;
+}
+
+pub static SCENES: &[(&str, fn(&mut AppState))] = &[
+    ("default", |_| {}),
+    ("list", |_| {}),
+    ("list-demo", |s| {
+        seed_demo(s);
+        s.live = false;
+    }),
+    ("list-light", |s| {
+        seed_demo(s);
+        s.light_mode = true;
+        s.live = false;
+    }),
+    ("trace-both", scene_trace0),
+    ("trace-selected-svc", |s| {
+        scene_trace0(s);
+        s.select_span("1111111111111107", None);
+    }),
+    ("trace-collapsed", |s| {
+        scene_trace0(s);
+        s.toggle_collapse("1111111111111103");
+        s.select_span("1111111111111103", None);
+    }),
+    ("trace-map", |s| {
+        scene_trace0(s);
+        s.set_trace_view(TraceView::Map);
+        s.select_span("1111111111111107", None);
+    }),
+    ("trace-waterfall", |s| {
+        scene_trace0(s);
+        s.trace_view = TraceView::Waterfall;
+        s.select_span("1111111111111107", None);
+    }),
+    ("trace-light", |s| {
+        scene_trace0(s);
+        s.light_mode = true;
+        s.select_span("1111111111111107", None);
+    }),
+    ("global-map", |s| {
+        seed_demo(s);
+        s.live = false;
+        s.open_global_map();
+        s.selected_map_svc = "checkout-api".to_string();
+    }),
+    ("global-map-light", |s| {
+        seed_demo(s);
+        s.light_mode = true;
+        s.live = false;
+        s.open_global_map();
+    }),
+];

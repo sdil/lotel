@@ -1,9 +1,4 @@
-.blood/
-*.exe
-*.dll
-*.pdb
-*.lib
-*.exp
-*.o
-*.obj
+/target
 /otel_viewer
+*.app
+.DS_Store
