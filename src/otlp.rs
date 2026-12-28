@@ -46,6 +46,7 @@ pub fn gunzip_limited(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+#[cfg(test)]
 pub fn gzip_compress(bytes: &[u8]) -> Vec<u8> {
     use std::io::Write;
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());

@@ -19,6 +19,45 @@ pub enum TraceView {
     Both,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SortMode {
+    #[default]
+    Time,
+    Duration,
+}
+
+impl SortMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SortMode::Time => "Time",
+            SortMode::Duration => "Duration",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            SortMode::Time => "newest first",
+            SortMode::Duration => "longest first",
+        }
+    }
+}
+
+pub fn sort_trace_summaries(list: &mut [TraceSummary], mode: SortMode) {
+    match mode {
+        SortMode::Time => list.sort_by(|a, b| {
+            b.min_start
+                .cmp(&a.min_start)
+                .then_with(|| a.trace_id.cmp(&b.trace_id))
+        }),
+        SortMode::Duration => list.sort_by(|a, b| {
+            b.dur_ns
+                .cmp(&a.dur_ns)
+                .then_with(|| b.min_start.cmp(&a.min_start))
+                .then_with(|| a.trace_id.cmp(&b.trace_id))
+        }),
+    }
+}
+
 pub fn fmt_dur_ns(ns: u64) -> String {
     if ns < 1_000 {
         format!("{ns} ns")
@@ -123,22 +162,61 @@ struct TraceAcc {
     services: Vec<String>,
 }
 
+fn contains_ci(hay: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if hay.is_ascii() && needle_lower.is_ascii() {
+        let h = hay.as_bytes();
+        let n = needle_lower.as_bytes();
+        n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+    } else {
+        hay.to_lowercase().contains(needle_lower)
+    }
+}
+
+fn attrs_match_filter(attrs: &[crate::model::Attr], lf: &str) -> bool {
+    attrs
+        .iter()
+        .any(|a| contains_ci(&a.key, lf) || contains_ci(&a.value, lf))
+}
+
+/// True when any field of the span — names, IDs, status, scope, attributes,
+/// resource attributes, or events (names and event attributes) — matches the
+/// already-lowercased filter.
+pub fn span_matches_filter(sp: &Span, lf: &str) -> bool {
+    if lf.is_empty() {
+        return true;
+    }
+    contains_ci(&sp.name, lf)
+        || contains_ci(&sp.service_name, lf)
+        || contains_ci(&sp.trace_id, lf)
+        || contains_ci(&sp.span_id, lf)
+        || contains_ci(&sp.parent_span_id, lf)
+        || contains_ci(&sp.trace_state, lf)
+        || contains_ci(&sp.scope_name, lf)
+        || contains_ci(&sp.status_message, lf)
+        || contains_ci(kind_label(sp.kind), lf)
+        || contains_ci(status_label(sp.status_code), lf)
+        || attrs_match_filter(&sp.attributes, lf)
+        || attrs_match_filter(&sp.resource_attrs, lf)
+        || sp
+            .events
+            .iter()
+            .any(|ev| contains_ci(&ev.name, lf) || attrs_match_filter(&ev.attributes, lf))
+}
+
 pub fn summarize_traces(spans: &[Arc<Span>], filter: &str) -> Vec<TraceSummary> {
     let lf = filter.to_lowercase();
-    let mut acc: Vec<TraceAcc> = Vec::new();
+    let mut acc: Vec<(TraceAcc, bool)> = Vec::new();
     let mut tmap: HashMap<&str, usize> = HashMap::new();
 
     for sp in spans {
-        let keep = lf.is_empty()
-            || sp.name.to_lowercase().contains(&lf)
-            || sp.service_name.to_lowercase().contains(&lf)
-            || sp.trace_id.to_lowercase().contains(&lf);
-        if !keep {
-            continue;
-        }
         let tid: &str = &sp.trace_id;
+        let matched = span_matches_filter(sp, &lf);
         if let Some(&ti) = tmap.get(tid) {
-            let a = &mut acc[ti];
+            let (a, hit) = &mut acc[ti];
+            *hit |= matched;
             a.summary.span_count += 1;
             if sp.is_error() {
                 a.summary.err_count += 1;
@@ -159,29 +237,34 @@ pub fn summarize_traces(spans: &[Arc<Span>], filter: &str) -> Vec<TraceSummary> 
         } else {
             tmap.insert(tid, acc.len());
             let is_root = sp.parent_span_id.is_empty();
-            acc.push(TraceAcc {
-                summary: TraceSummary {
-                    trace_id: sp.trace_id.clone(),
-                    root_name: sp.name.clone(),
-                    services_text: String::new(),
-                    min_start: sp.start_unix_nano,
-                    dur_ns: 0,
-                    span_count: 1,
-                    err_count: usize::from(sp.is_error()),
+            acc.push((
+                TraceAcc {
+                    summary: TraceSummary {
+                        trace_id: sp.trace_id.clone(),
+                        root_name: sp.name.clone(),
+                        services_text: String::new(),
+                        min_start: sp.start_unix_nano,
+                        dur_ns: 0,
+                        span_count: 1,
+                        err_count: usize::from(sp.is_error()),
+                    },
+                    max_end: sp.end_unix_nano,
+                    has_root: is_root,
+                    services: vec![sp.service_name.clone()],
                 },
-                max_end: sp.end_unix_nano,
-                has_root: is_root,
-                services: vec![sp.service_name.clone()],
-            });
+                matched,
+            ));
         }
     }
 
     let mut out: Vec<TraceSummary> = acc
         .into_iter()
-        .map(|a| TraceSummary {
-            dur_ns: a.max_end.saturating_sub(a.summary.min_start),
-            services_text: a.services.join(", "),
-            ..a.summary
+        .filter_map(|(a, hit)| {
+            hit.then(|| TraceSummary {
+                dur_ns: a.max_end.saturating_sub(a.summary.min_start),
+                services_text: a.services.join(", "),
+                ..a.summary
+            })
         })
         .collect();
     out.sort_by(|a, b| b.min_start.cmp(&a.min_start));
@@ -274,12 +357,17 @@ fn walk_tree(
     seen[ix] = true;
     let closed_now = apply_collapse && collapsed.contains(&spans[ix].span_id);
     let hidden = if closed_now {
-        let mut desc_seen = vec![false; spans.len()];
-        for i in 0..seen.len() {
-            desc_seen[i] = seen[i];
-        }
+        let mut desc_seen = seen.to_vec();
         desc_seen[ix] = true;
-        count_desc(ix, kids, &mut desc_seen)
+        let hidden = count_desc(ix, kids, &mut desc_seen);
+        // Mark hidden descendants as visited too, so the orphan pass below does not
+        // re-emit them as roots after their collapsed ancestor stopped recursion.
+        for i in 0..seen.len() {
+            if desc_seen[i] {
+                seen[i] = true;
+            }
+        }
+        hidden
     } else {
         0
     };
@@ -553,7 +641,8 @@ pub fn fit_map_zoom(spans: &[Arc<Span>], avail_w: f32, avail_h: f32) -> f32 {
     }
     let zx = (avail_w - 24.0) / nat.width;
     let zy = (avail_h - 24.0) / nat.height;
-    1.2_f32.min(0.9_f32.max(zx.min(zy)))
+    // Allow zooming out far enough to fit every node in compact views (Both mode).
+    1.2_f32.min(0.45_f32.max(zx.min(zy)))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -602,6 +691,7 @@ pub fn svc_accent_rgb(name: &str) -> u32 {
     COLORS[(h % 8) as usize]
 }
 
+#[cfg(test)]
 pub fn find_map_hit(layout: &MapLayout, x: f32, y: f32) -> Option<String> {
     // Note: layout nodes carry x/y already including pan offsets.
     for n in &layout.nodes {

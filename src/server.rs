@@ -298,6 +298,7 @@ pub struct IngestServer {
 }
 
 impl IngestServer {
+    #[cfg(test)]
     pub fn stop(mut self) {
         let _ = self.stop_tx.send(true);
         if let Some(j) = self.join.take() {

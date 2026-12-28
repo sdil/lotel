@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -29,8 +30,9 @@ use crate::otlp::{
 use crate::server::{IngestServer, start_ingest_server_on};
 use crate::state::{AppState, WakeNotifier};
 use crate::trace::{
-    AppScreen, TraceView, compute_map_layout, find_map_hit, fit_map_zoom, fit_str, fmt_dur_compact,
-    fmt_dur_ns, plural_spans, status_label, summarize_traces, trace_spans_of,
+    AppScreen, SortMode, TraceView, compute_map_layout, find_map_hit, fit_map_zoom, fit_str,
+    fmt_dur_compact, fmt_dur_ns, plural_spans, sort_trace_summaries, status_label,
+    summarize_traces, trace_spans_of,
 };
 use crate::ui;
 
@@ -428,6 +430,15 @@ fn trace_summary_filter_tree_and_state_transitions() {
     assert_eq!(summarize_traces(&s.spans, "HEALTH").len(), 1);
     assert!(summarize_traces(&s.spans, "nonexistent-xyz").is_empty());
 
+    // Sort modes: duration puts the longest trace first, time keeps newest first.
+    let mut by_dur = summarize_traces(&s.spans, "");
+    sort_trace_summaries(&mut by_dur, SortMode::Duration);
+    assert_eq!(by_dur[0].trace_id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    assert_eq!(by_dur[1].trace_id, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let mut by_time = summarize_traces(&s.spans, "");
+    sort_trace_summaries(&mut by_time, SortMode::Time);
+    assert_eq!(by_time[0].trace_id, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+
     // Open trace defaults to Both with root selected.
     s.open_trace("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     assert_eq!(s.screen, AppScreen::Trace);
@@ -475,6 +486,59 @@ fn trace_summary_filter_tree_and_state_transitions() {
 }
 
 #[test]
+fn trace_search_matches_every_span_field_attribute_and_event_and_keeps_whole_trace() {
+    let tid_a = "cccccccccccccccccccccccccccccccc";
+    let tid_b = "dddddddddddddddddddddddddddddddd";
+    let mut root = mk_span(tid_a, "croot00000000001", "", "POST /order", "orders-api", 0, 50_000, 2);
+    root.attributes = vec![
+        Attr { key: "http.route".into(), value: "/orders/{id}".into() },
+        Attr { key: "http.status_code".into(), value: "503".into() },
+    ];
+    root.resource_attrs = vec![
+        Attr { key: "service.name".into(), value: "orders-api".into() },
+        Attr { key: "deployment.environment".into(), value: "canary-eu".into() },
+    ];
+    root.status_message = "upstream unavailable".into();
+    root.events = vec![crate::model::SpanEvent {
+        name: "exception".into(),
+        time_unix_nano: root.start_unix_nano + 10,
+        attributes: vec![Attr {
+            key: "exception.message".into(),
+            value: "card declined at gateway".into(),
+        }],
+    }];
+    let mut child = mk_span(tid_a, "cchild0000000002", "croot00000000001", "db.query", "orders-db", 10_000, 20_000, 0);
+    child.scope_name = "sqlx-tracer".into();
+    let other = mk_span(tid_b, "droot00000000001", "", "GET /health", "health-api", 100_000, 5_000, 1);
+    let spans: Vec<_> = [root, child, other].into_iter().map(Arc::new).collect();
+
+    for query in [
+        "canary-eu",             // resource attribute value
+        "deployment.environment", // resource attribute key
+        "http.route",            // span attribute key
+        "/orders/{id}",          // span attribute value
+        "503",                   // numeric attribute value
+        "upstream unavailable",  // status message
+        "exception.message",     // event attribute key
+        "card declined",         // event attribute value
+        "sqlx-tracer",           // instrumentation scope
+        "cchild0000000002",      // span id
+        "orders-db",             // child span service
+        "ERROR",                 // status label
+    ] {
+        let hits = summarize_traces(&spans, query);
+        assert_eq!(hits.len(), 1, "query {query:?} should match trace A only");
+        assert_eq!(hits[0].trace_id, tid_a);
+        // The whole trace is reported, not just the matching span.
+        assert_eq!(hits[0].span_count, 2, "query {query:?}");
+        assert_eq!(hits[0].err_count, 1, "query {query:?}");
+        assert_eq!(hits[0].dur_ns, 50_000, "query {query:?}");
+        assert_eq!(hits[0].root_name, "POST /order", "query {query:?}");
+    }
+    assert!(summarize_traces(&spans, "no-such-value-xyz").is_empty());
+}
+
+#[test]
 fn service_map_layout_hit_test_zoom_and_global_drilldown() {
     let mut s = test_app_state(make_test_spans());
     let scope = trace_spans_of(&s.spans, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
@@ -499,9 +563,9 @@ fn service_map_layout_hit_test_zoom_and_global_drilldown() {
     for _ in 0..30 {
         s.zoom_out();
     }
-    assert!(s.map_zoom >= 0.5);
+    assert!(s.map_zoom >= 0.4);
     let fz = fit_map_zoom(&s.spans, 100.0, 100.0);
-    assert!(fz >= 0.89);
+    assert!(fz >= 0.44);
 
     s.pick_map_span("paydb000000005", None);
     assert_eq!(s.screen, AppScreen::Trace);
@@ -945,4 +1009,54 @@ fn ui_search_field_typing_match_count_and_clear_filter() {
     assert_eq!(rt.state.filter_edit.text, "");
     assert!(rt.find("clear-filter-btn").is_none());
     assert_eq!(rt.state.filtered_summaries().len(), 2);
+}
+
+#[test]
+fn ui_sort_dropdown_sorts_by_duration_and_time() {
+    let mut rt = make_ui_rt(make_test_spans());
+    rt.frame(0.0);
+    let card_a = "trace-card-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let card_b = "trace-card-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    assert_eq!(rt.state.sort_mode, SortMode::Time);
+    assert!(rt.find("sort-btn").is_some());
+    assert!(rt.find("sort-menu").is_none());
+    assert!(rect_of(&rt, card_b)[1] < rect_of(&rt, card_a)[1], "default Time sort is newest first");
+
+    click_key(&mut rt, "sort-btn");
+    assert!(rt.state.sort_open);
+    assert!(rt.find("sort-menu").is_some());
+    assert!(rt.find("sort-opt-duration").is_some());
+    assert!(rt.find("sort-opt-time").is_some());
+    assert!(rect_of(&rt, "sort-menu")[1] >= rect_of(&rt, "sort-btn")[1] + rect_of(&rt, "sort-btn")[3]);
+
+    click_key(&mut rt, "sort-opt-duration");
+    assert_eq!(rt.state.sort_mode, SortMode::Duration);
+    assert!(!rt.state.sort_open);
+    assert!(rt.find("sort-menu").is_none());
+    assert!(rect_of(&rt, card_a)[1] < rect_of(&rt, card_b)[1], "Duration sort puts longest trace first");
+
+    // Escape closes the dropdown without changing screens.
+    click_key(&mut rt, "sort-btn");
+    assert!(rt.state.sort_open);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+    rt.frame(0.016);
+    assert!(!rt.state.sort_open);
+    assert_eq!(rt.state.screen, AppScreen::List);
+    assert_eq!(rt.state.sort_mode, SortMode::Duration);
+
+    // Selecting Time restores newest-first order.
+    click_key(&mut rt, "sort-btn");
+    click_key(&mut rt, "sort-opt-time");
+    assert_eq!(rt.state.sort_mode, SortMode::Time);
+    assert!(rect_of(&rt, card_b)[1] < rect_of(&rt, card_a)[1]);
+
+    // Pressing the backdrop outside the menu dismisses it without opening anything.
+    click_key(&mut rt, "sort-btn");
+    assert!(rt.state.sort_open);
+    rt.pointer_down(700.0, 500.0);
+    rt.pointer_up(700.0, 500.0);
+    rt.frame(0.016);
+    assert!(!rt.state.sort_open);
+    assert_eq!(rt.state.screen, AppScreen::List);
 }

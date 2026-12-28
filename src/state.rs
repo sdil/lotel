@@ -6,8 +6,9 @@ use rune::{ColorScheme, TextEdit, Tx};
 
 use crate::model::{SharedStore, Span};
 use crate::trace::{
-    AppScreen, MapLayout, RowItem, TraceSummary, TraceView, compute_map_layout, default_root_span,
-    find_span_index, fit_map_zoom, order_trace_rows, root_service_name, trace_spans_of,
+    AppScreen, MapLayout, RowItem, SortMode, TraceSummary, TraceView, compute_map_layout,
+    default_root_span, find_span_index, fit_map_zoom, order_trace_rows, root_service_name,
+    sort_trace_summaries, trace_spans_of,
 };
 
 pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
@@ -42,6 +43,8 @@ pub struct AppState {
     pub selected_span: String,
     pub selected_map_svc: String,
     pub filter_edit: TextEdit,
+    pub sort_mode: SortMode,
+    pub sort_open: bool,
     pub live: bool,
     pub light_mode: bool,
     pub trace_view: TraceView,
@@ -59,7 +62,7 @@ pub struct AppState {
     pub ingest_port: u16,
     pub ingest_error: Option<String>,
     pub collapse_version: u64,
-    pub summary_cache: RefCell<Option<(u64, String, Arc<Vec<TraceSummary>>)>>,
+    pub summary_cache: RefCell<Option<(u64, String, SortMode, Arc<Vec<TraceSummary>>)>>,
     pub rows_cache: RefCell<Option<(String, u64, u64, Arc<Vec<RowItem>>)>>,
 }
 
@@ -82,6 +85,8 @@ impl AppState {
             selected_span: String::new(),
             selected_map_svc: String::new(),
             filter_edit: TextEdit::default(),
+            sort_mode: SortMode::Time,
+            sort_open: false,
             live: true,
             light_mode: false,
             trace_view: TraceView::Both,
@@ -108,15 +113,17 @@ impl AppState {
         let filter = self.filter_edit.text.as_str();
         {
             let cache = self.summary_cache.borrow();
-            if let Some((rev, cached_filter, list)) = cache.as_ref() {
-                if *rev == self.rev && cached_filter == filter {
+            if let Some((rev, cached_filter, cached_sort, list)) = cache.as_ref() {
+                if *rev == self.rev && cached_filter == filter && *cached_sort == self.sort_mode {
                     return Arc::clone(list);
                 }
             }
         }
-        let list = Arc::new(crate::trace::summarize_traces(&self.spans, filter));
+        let mut list = crate::trace::summarize_traces(&self.spans, filter);
+        sort_trace_summaries(&mut list, self.sort_mode);
+        let list = Arc::new(list);
         *self.summary_cache.borrow_mut() =
-            Some((self.rev, filter.to_string(), Arc::clone(&list)));
+            Some((self.rev, filter.to_string(), self.sort_mode, Arc::clone(&list)));
         list
     }
 
@@ -189,6 +196,7 @@ impl AppState {
         }
         self.refresh_from_store();
         self.screen = AppScreen::List;
+        self.sort_open = false;
         self.trace_id.clear();
         self.selected_span.clear();
         self.selected_map_svc.clear();
@@ -201,13 +209,28 @@ impl AppState {
         self.filter_edit.clear();
     }
 
+    pub fn toggle_sort_menu(&mut self) {
+        self.sort_open = !self.sort_open;
+    }
+
+    pub fn close_sort_menu(&mut self) {
+        self.sort_open = false;
+    }
+
+    pub fn set_sort_mode(&mut self, mode: SortMode) {
+        self.sort_mode = mode;
+        self.sort_open = false;
+    }
+
     pub fn back(&mut self) {
         self.screen = AppScreen::List;
+        self.sort_open = false;
         self.trace_id.clear();
     }
 
     pub fn open_global_map(&mut self) {
         self.screen = AppScreen::GlobalMap;
+        self.sort_open = false;
         self.map_zoom = fit_map_zoom(&self.spans, 1080.0, 760.0);
         self.map_pan_x = 0.0;
         self.map_pan_y = 0.0;
@@ -215,6 +238,7 @@ impl AppState {
 
     pub fn open_trace(&mut self, tid: &str) {
         self.screen = AppScreen::Trace;
+        self.sort_open = false;
         self.trace_id = tid.to_string();
         let t_spans = trace_spans_of(&self.spans, tid);
         self.selected_span = default_root_span(&t_spans).unwrap_or_default();
@@ -271,7 +295,15 @@ impl AppState {
         }
 
         let scope = self.map_scope_spans();
-        let layout = compute_map_layout(&scope, self.map_zoom, self.map_pan_x, self.map_pan_y);
+        let natural = compute_map_layout(&scope, self.map_zoom, 0.0, 0.0);
+        let center_x = ((self.map_view_w - natural.width) * 0.5).max(0.0);
+        let center_y = ((self.map_view_h - natural.height) * 0.5).max(0.0);
+        let layout = compute_map_layout(
+            &scope,
+            self.map_zoom,
+            self.map_pan_x + center_x,
+            self.map_pan_y + center_y,
+        );
         self.pan_node_into_view(&layout, &svc_key);
     }
 
@@ -370,7 +402,7 @@ impl AppState {
     }
 
     pub fn zoom_out(&mut self) {
-        self.map_zoom = (self.map_zoom / 1.25).max(0.5);
+        self.map_zoom = (self.map_zoom / 1.25).max(0.4);
     }
 
     pub fn zoom_reset(&mut self) {
@@ -405,6 +437,7 @@ impl AppState {
         self.span_col_w = -1.0;
     }
 
+    #[cfg(test)]
     pub fn map_click_at(&mut self, x: f32, y: f32) {
         let scope = self.map_scope_spans();
         let layout = compute_map_layout(&scope, self.map_zoom, self.map_pan_x, self.map_pan_y);

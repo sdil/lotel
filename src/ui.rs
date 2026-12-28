@@ -3,17 +3,17 @@ use std::sync::Arc;
 
 use rune::tok::type_;
 use rune::{
-    Align, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, ScrollSpec, Shape, TextStyle, Tx, WheelEvent, canvas,
-    col, el, row, spacer, text, text_input,
+    Align, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, ScrollSpec, Shape, Side, TextStyle, Tx,
+    WheelEvent, canvas, col, el, row, spacer, text, text_input,
 };
 
 use crate::model::{Attr, Span, SpanEvent};
 use crate::state::AppState;
 use crate::trace::{
-    AppScreen, MapLayout, MapNodeBox, RowItem, TraceSummary, TraceView, compute_map_layout,
-    default_root_span, edge_geom, fit_str, fmt_clock_ns, fmt_dur_compact, fmt_dur_ns, kind_label,
-    plural_spans, root_service_name, status_label, svc_accent_rgb, trace_err_count, trace_max_end,
-    trace_min_start, trace_spans_of,
+    AppScreen, MapLayout, MapNodeBox, RowItem, SortMode, TraceSummary, TraceView,
+    compute_map_layout, default_root_span, edge_geom, fit_str, fmt_clock_ns, fmt_dur_compact,
+    fmt_dur_ns, kind_label, plural_spans, root_service_name, status_label, svc_accent_rgb,
+    trace_err_count, trace_max_end, trace_min_start, trace_spans_of,
 };
 
 // ---------------- Palette & typography ----------------
@@ -277,9 +277,11 @@ fn draw_filter_bar(s: &AppState, p: Pal, matching: usize) -> El {
             text_input(&s.filter_edit, f_body())
                 .key("main-search-field")
                 .label("Search traces")
+                .single_line()
                 .placeholder("Search by service, span name, or trace ID...", p.dim)
                 .color(p.text)
                 .caret(p.text, p.accent.alpha(0.25))
+                .on_edit(|s: &mut AppState| &mut s.filter_edit)
                 .grow(1.0)
                 .h(36.0)
                 .px(12.0)
@@ -297,7 +299,100 @@ fn draw_filter_bar(s: &AppState, p: Pal, matching: usize) -> El {
                 .on_press(|s: &mut AppState| s.clear_filter()),
         );
     }
+
+    let sort_label = format!("{} \u{25be}", s.sort_mode.label());
+    r = r.child(
+        row()
+            .gap(6.0)
+            .items_center()
+            .child(text("Sort").font(f_small()).color(p.muted))
+            .child(
+                btn("sort-btn", &sort_label, p, s.sort_open)
+                    .w(128.0)
+                    .role("combobox")
+                    .label(format!("Sort traces by {}, {}", s.sort_mode.label(), s.sort_mode.hint()))
+                    .on_press(|s: &mut AppState| s.toggle_sort_menu()),
+            ),
+    );
     r
+}
+
+fn sort_option(
+    key: &str,
+    mode: SortMode,
+    selected: bool,
+    p: Pal,
+) -> El {
+    let label = mode.label().to_string();
+    let hint = mode.hint().to_string();
+    row()
+        .key(key.to_string())
+        .role("option")
+        .label(format!("{label}, {hint}"))
+        .w_full()
+        .h(42.0)
+        .px(8.0)
+        .gap(8.0)
+        .items_center()
+        .radius(5.0)
+        .fill(if selected { p.sel } else { p.card })
+        .hover_fill(if selected { p.sel } else { p.hover })
+        .cursor(Cursor::Pointer)
+        .focusable(true)
+        .on_press(move |s: &mut AppState| s.set_sort_mode(mode))
+        .child(
+            text(if selected { "\u{2713}" } else { "" })
+                .font(f_bold())
+                .color(p.accent)
+                .w(14.0)
+                .align(Align::Center),
+        )
+        .child(
+            col()
+                .gap(1.0)
+                .grow(1.0)
+                .shrink()
+                .child(
+                    text(label)
+                        .font(if selected { f_small_bold() } else { f_body() })
+                        .color(if selected { p.accent } else { p.text }),
+                )
+                .child(text(hint).font(f_small()).color(p.muted)),
+        )
+}
+
+fn draw_sort_menu(s: &AppState, p: Pal) -> El {
+    col()
+        .key("sort-menu")
+        .role("listbox")
+        .label("Sort traces by")
+        .anchored("sort-btn", Side::Bottom, Align::End, 6.0)
+        .w(196.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(8.0)
+        .fill(p.card)
+        .border(1.0, p.border)
+        .child(
+            text("Sort traces by")
+                .font(f_small_bold())
+                .color(p.muted)
+                .px(8.0)
+                .pt(2.0)
+                .pb(4.0),
+        )
+        .child(sort_option(
+            "sort-opt-duration",
+            SortMode::Duration,
+            s.sort_mode == SortMode::Duration,
+            p,
+        ))
+        .child(sort_option(
+            "sort-opt-time",
+            SortMode::Time,
+            s.sort_mode == SortMode::Time,
+            p,
+        ))
 }
 
 // ---------------- Trace list ----------------
@@ -432,14 +527,23 @@ fn draw_trace_list(s: &AppState, p: Pal) -> El {
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default())
-        .virtual_rows_version((s.rev, s.filter_edit.text.clone()))
-        .virtual_rows(
-            build_items.len(),
-            78.0,
-            move |_: &AppState, i: usize| -> Cow<'_, str> {
-                Cow::Owned(format!("trace-card-{}", key_items[i].trace_id))
-            },
-            move |_: &AppState, i: usize| trace_card(&build_items[i], p),
+        .child(
+            col()
+                .key("trace-list-rows")
+                .w_full()
+                .virtual_rows_version((
+                    s.rev,
+                    s.filter_edit.text.clone(),
+                    s.sort_mode,
+                ))
+                .virtual_rows(
+                    build_items.len(),
+                    78.0,
+                    move |_: &AppState, i: usize| -> Cow<'_, str> {
+                        Cow::Owned(format!("trace-card-{}", key_items[i].trace_id))
+                    },
+                    move |_: &AppState, i: usize| trace_card(&build_items[i], p),
+                ),
         )
 }
 
@@ -553,6 +657,7 @@ fn draw_span_inspector(
         body = body
             .child(
                 text(sp.name.clone())
+                    .key("insp-name")
                     .font(f_title())
                     .color(p.text)
                     .wrap()
@@ -565,6 +670,7 @@ fn draw_span_inspector(
                     kind_label(sp.kind),
                     sp.service_name
                 ))
+                .key("insp-sub")
                 .font(f_small_bold())
                 .color(status_col)
                 .wrap()
@@ -574,6 +680,7 @@ fn draw_span_inspector(
         if !sp.status_message.is_empty() {
             body = body.child(
                 el()
+                    .key("insp-err")
                     .w_full()
                     .padding(8.0)
                     .radius(6.0)
@@ -591,6 +698,7 @@ fn draw_span_inspector(
         let offset_ns = sp.start_unix_nano.saturating_sub(tmin);
         body = body.child(
             col()
+                .key("insp-meta")
                 .w_full()
                 .pt(4.0)
                 .gap(1.0)
@@ -614,7 +722,7 @@ fn draw_span_inspector(
             let pid = sp.parent_span_id.clone();
             let label = format!("Parent span {}", fit_str(&pid, 18));
             body = body.child(
-                row().w_full().h(34.0).pt(2.0).items_center().child(
+                row().key("insp-parent").w_full().h(34.0).pt(2.0).items_center().child(
                     btn("parent-btn", &label, p, false)
                         .on_press(move |s: &mut AppState, tx: &mut Tx| s.select_span(&pid, Some(tx))),
                 ),
@@ -630,6 +738,7 @@ fn draw_span_inspector(
 
         if !sp.events.is_empty() {
             let mut ev_col = col()
+                .key("insp-events")
                 .w_full()
                 .gap(4.0)
                 .pt(6.0)
@@ -689,6 +798,7 @@ fn draw_span_inspector(
     } else {
         body = body.child(
             text("Select a span to inspect it")
+                .key("insp-empty")
                 .font(f_small())
                 .color(p.muted)
                 .wrap()
@@ -1016,19 +1126,24 @@ fn draw_waterfall(
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default())
-        .virtual_rows_version(row_version)
-        .virtual_rows(
-            n_rows,
-            36.0,
-            move |_: &AppState, i: usize| -> Cow<'_, str> {
-                let item = &items_for_key[i];
-                Cow::Owned(format!("wf-row-{}", t_spans_for_key[item.ix].span_id))
-            },
-            move |s: &AppState, i: usize| {
-                let item = &items_for_build[i];
-                let sp = &t_spans_for_build[item.ix];
-                waterfall_row(s, sp, item, p, tmin, tdur, &cols, auto_name_w)
-            },
+        .child(
+            col()
+                .key("wf-rows")
+                .w_full()
+                .virtual_rows_version(row_version)
+                .virtual_rows(
+                    n_rows,
+                    36.0,
+                    move |_: &AppState, i: usize| -> Cow<'_, str> {
+                        let item = &items_for_key[i];
+                        Cow::Owned(format!("wf-row-{}", t_spans_for_key[item.ix].span_id))
+                    },
+                    move |s: &AppState, i: usize| {
+                        let item = &items_for_build[i];
+                        let sp = &t_spans_for_build[item.ix];
+                        waterfall_row(s, sp, item, p, tmin, tdur, &cols, auto_name_w)
+                    },
+                ),
         );
 
     col()
@@ -1176,10 +1291,15 @@ fn map_node_el(
     } else {
         (1.3 * z).max(1.0)
     };
+    let compact = n.h < 46.0;
     let sub = if n.is_client {
         format!("{} requests", n.span_count)
+    } else if n.err_count > 0 && compact {
+        format!("{} · {} · {} err", n.span_count, fmt_dur_compact(n.avg_ns), n.err_count)
     } else if n.err_count > 0 {
         format!("{} · {} · {} err", plural_spans(n.span_count), fmt_dur_compact(n.avg_ns), n.err_count)
+    } else if compact {
+        format!("{} · {} avg", n.span_count, fmt_dur_compact(n.avg_ns))
     } else {
         format!("{} · {} avg", plural_spans(n.span_count), fmt_dur_compact(n.avg_ns))
     };
@@ -1219,14 +1339,14 @@ fn map_node_el(
                 .gap(3.0 * z)
                 .child(
                     text(n.name.clone())
-                        .font(TextStyle::new((13.5 * z).max(11.5), 600.0))
+                        .font(TextStyle::new((13.5 * z).max(9.6), 600.0))
                         .color(p.text)
                         .truncate()
                         .w_full(),
                 )
                 .child(
                     text(sub)
-                        .font(TextStyle::new((11.0 * z).max(9.8), 400.0))
+                        .font(TextStyle::new((11.0 * z).max(8.6), 400.0))
                         .color(sub_col)
                         .truncate()
                         .w_full(),
@@ -1391,7 +1511,17 @@ fn draw_map_body(
     fixed_h: Option<f32>,
     prefix: &str,
 ) -> El {
-    let layout = compute_map_layout(&scope_spans, s.map_zoom, s.map_pan_x, s.map_pan_y);
+    // Center the fitted graph when it is smaller than the canvas so compact
+    // (Both mode) and global maps don't hug the top-left corner.
+    let natural = compute_map_layout(&scope_spans, s.map_zoom, 0.0, 0.0);
+    let center_x = ((s.map_view_w - natural.width) * 0.5).max(0.0);
+    let center_y = ((s.map_view_h - natural.height) * 0.5).max(0.0);
+    let layout = compute_map_layout(
+        &scope_spans,
+        s.map_zoom,
+        s.map_pan_x + center_x,
+        s.map_pan_y + center_y,
+    );
     let sel_key = s.selected_map_svc.clone();
     let z = s.map_zoom;
 
@@ -1614,7 +1744,8 @@ fn draw_trace_detail(s: &AppState, p: Pal, cx: &Cx<AppState>) -> El {
     let mut root = col()
         .key("trace-detail-root")
         .w_full()
-        .h_full()
+        .grow(1.0)
+        .min_h(0.0)
         .gap(2.0)
         .fill(p.bg)
         .child(toolbar)
@@ -1655,7 +1786,8 @@ fn draw_global_map_view(s: &AppState, p: Pal) -> El {
     col()
         .key("global-map-root")
         .w_full()
-        .h_full()
+        .grow(1.0)
+        .min_h(0.0)
         .px(14.0)
         .pt(4.0)
         .pb(14.0)
@@ -1724,13 +1856,32 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             root = root.child(draw_global_map_view(s, p));
         }
     }
+
+    if s.screen == AppScreen::List && s.sort_open {
+        root = root
+            .child(
+                el()
+                    .key("sort-backdrop")
+                    .role("none")
+                    .w_full()
+                    .h_full()
+                    .anchored_backdrop("sort-btn")
+                    .press_on_down()
+                    .on_press(|s: &mut AppState| s.close_sort_menu()),
+            )
+            .child(draw_sort_menu(s, p));
+    }
     root
 }
 
 pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Escape => {
-            if s.screen != AppScreen::List {
+            if s.sort_open {
+                s.close_sort_menu();
+                tx.instant();
+                true
+            } else if s.screen != AppScreen::List {
                 s.back();
                 tx.instant();
                 true
