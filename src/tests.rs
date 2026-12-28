@@ -536,6 +536,45 @@ fn trace_search_matches_every_span_field_attribute_and_event_and_keeps_whole_tra
         assert_eq!(hits[0].root_name, "POST /order", "query {query:?}");
     }
     assert!(summarize_traces(&spans, "no-such-value-xyz").is_empty());
+
+    // Search previews identify every matched span and the matching field/value.
+    let by_event = summarize_traces(&spans, "card declined");
+    assert_eq!(by_event[0].matches.len(), 1);
+    let pv = &by_event[0].matches[0];
+    assert_eq!(pv.span_id, "croot00000000001");
+    assert_eq!(pv.span_name, "POST /order");
+    assert!(pv.detail.contains("event exception"), "detail: {}", pv.detail);
+    assert!(pv.detail.contains("exception.message = card declined at gateway"), "detail: {}", pv.detail);
+
+    let by_service = summarize_traces(&spans, "orders-db");
+    assert_eq!(by_service[0].matches.len(), 1);
+    let pv = &by_service[0].matches[0];
+    assert_eq!(pv.span_id, "cchild0000000002");
+    assert_eq!(pv.span_name, "db.query");
+    assert_eq!(pv.service_name, "orders-db");
+    assert!(pv.detail.contains("service: orders-db"));
+
+    let by_res = summarize_traces(&spans, "canary-eu");
+    let pv = &by_res[0].matches[0];
+    assert_eq!(pv.span_id, "croot00000000001");
+    assert!(pv.detail.contains("resource deployment.environment = canary-eu"), "detail: {}", pv.detail);
+
+    let by_attr = summarize_traces(&spans, "503");
+    let pv = &by_attr[0].matches[0];
+    assert!(pv.detail.contains("attribute http.status_code = 503"), "detail: {}", pv.detail);
+
+    // Multiple matching spans in a trace are all returned, in span order.
+    let multi = summarize_traces(&spans, "orders");
+    assert_eq!(multi[0].matches.len(), 2);
+    assert_eq!(multi[0].matches[0].span_id, "croot00000000001");
+    assert_eq!(multi[0].matches[0].service_name, "orders-api");
+    assert_eq!(multi[0].matches[1].span_id, "cchild0000000002");
+    assert_eq!(multi[0].matches[1].service_name, "orders-db");
+
+    // With no filter there are no match previews.
+    let unfiltered = summarize_traces(&spans, "");
+    assert_eq!(unfiltered.len(), 2);
+    assert!(unfiltered.iter().all(|t| t.matches.is_empty()));
 }
 
 #[test]
@@ -1091,6 +1130,36 @@ fn ui_search_field_typing_match_count_and_clear_filter() {
     assert_eq!(rt.state.filter_edit.text, "pay");
     assert_eq!(rt.state.filtered_summaries().len(), 1);
     assert!(rt.find("clear-filter-btn").is_some());
+
+    // Every matching span gets its own preview item in the trace card.
+    let summary = &rt.state.filtered_summaries()[0];
+    assert_eq!(summary.matches.len(), 2);
+    assert_eq!(summary.matches[0].span_id, "pay00000000004");
+    assert_eq!(summary.matches[0].span_name, "pay.charge");
+    assert_eq!(summary.matches[0].service_name, "pay-svc");
+    assert_eq!(summary.matches[1].span_id, "paydb000000005");
+    assert_eq!(summary.matches[1].span_name, "db.query");
+    let tid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    assert!(rt.find(&format!("match-item-{tid}-pay00000000004")).is_some());
+    assert!(rt.find(&format!("match-item-{tid}-paydb000000005")).is_some());
+
+    // Picking the second match opens that exact span in trace details.
+    click_key(&mut rt, &format!("match-item-{tid}-paydb000000005"));
+    assert_eq!(rt.state.screen, AppScreen::Trace);
+    assert_eq!(rt.state.selected_span, "paydb000000005");
+    assert_eq!(rt.state.selected_map_svc, "pay-svc");
+    assert!(rt.find("wf-row-paydb000000005").is_some());
+    click_key(&mut rt, "back-btn");
+    assert_eq!(rt.state.screen, AppScreen::List);
+
+    // Pressing the trace card header opens the first matched span.
+    click_key(&mut rt, &format!("trace-card-{tid}"));
+    assert_eq!(rt.state.screen, AppScreen::Trace);
+    assert_eq!(rt.state.selected_span, "pay00000000004");
+    assert_eq!(rt.state.selected_map_svc, "pay-svc");
+    assert!(rt.find("wf-row-pay00000000004").is_some());
+    click_key(&mut rt, "back-btn");
+    assert_eq!(rt.state.screen, AppScreen::List);
 
     click_key(&mut rt, "clear-filter-btn");
     assert_eq!(rt.state.filter_edit.text, "");

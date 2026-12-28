@@ -443,6 +443,14 @@ impl AppState {
         self.map_pan_y = 0.0;
     }
 
+    pub fn open_trace_at_span(&mut self, tid: &str, sid: Option<&str>, tx: Option<&mut Tx>) {
+        self.open_trace(tid);
+        if let Some(sid) = sid {
+            let sid = sid.to_string();
+            self.select_span(&sid, tx);
+        }
+    }
+
     pub fn map_scope_spans(&self) -> Vec<Arc<Span>> {
         if self.screen == AppScreen::Trace {
             trace_spans_of(&self.spans, &self.trace_id)

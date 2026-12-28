@@ -145,6 +145,14 @@ pub fn plural_spans(n: usize) -> String {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpanMatchPreview {
+    pub span_id: String,
+    pub span_name: String,
+    pub service_name: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraceSummary {
     pub trace_id: String,
     pub root_name: String,
@@ -153,6 +161,9 @@ pub struct TraceSummary {
     pub dur_ns: u64,
     pub span_count: usize,
     pub err_count: usize,
+    /// Every span in this trace matching the active filter, in span order,
+    /// each with a short description of what matched. Empty when no filter is active.
+    pub matches: Vec<SpanMatchPreview>,
 }
 
 struct TraceAcc {
@@ -160,6 +171,7 @@ struct TraceAcc {
     max_end: u64,
     has_root: bool,
     services: Vec<String>,
+    matches: Vec<SpanMatchPreview>,
 }
 
 fn contains_ci(hay: &str, needle_lower: &str) -> bool {
@@ -206,17 +218,95 @@ pub fn span_matches_filter(sp: &Span, lf: &str) -> bool {
             .any(|ev| contains_ci(&ev.name, lf) || attrs_match_filter(&ev.attributes, lf))
 }
 
+fn match_attrs_detail(label: &str, attrs: &[crate::model::Attr], lf: &str) -> Option<String> {
+    for a in attrs {
+        if contains_ci(&a.key, lf) || contains_ci(&a.value, lf) {
+            return Some(format!("{label} {} = {}", a.key, a.value));
+        }
+    }
+    None
+}
+
+/// Human-readable description of the first field on `sp` matching the
+/// already-lowercased filter, used for the main-screen search preview.
+pub fn span_match_detail(sp: &Span, lf: &str) -> String {
+    if lf.is_empty() {
+        return String::new();
+    }
+    if contains_ci(&sp.name, lf) {
+        return format!("span name: {}", sp.name);
+    }
+    if contains_ci(&sp.service_name, lf) {
+        return format!("service: {}", sp.service_name);
+    }
+    if contains_ci(&sp.scope_name, lf) {
+        return format!("scope: {}", sp.scope_name);
+    }
+    if contains_ci(&sp.status_message, lf) {
+        return format!("status message: {}", sp.status_message);
+    }
+    if contains_ci(&sp.trace_id, lf) {
+        return format!("trace_id: {}", sp.trace_id);
+    }
+    if contains_ci(&sp.span_id, lf) {
+        return format!("span_id: {}", sp.span_id);
+    }
+    if contains_ci(&sp.parent_span_id, lf) {
+        return format!("parent_span_id: {}", sp.parent_span_id);
+    }
+    if contains_ci(&sp.trace_state, lf) {
+        return format!("trace_state: {}", sp.trace_state);
+    }
+    if contains_ci(kind_label(sp.kind), lf) {
+        return format!("kind: {}", kind_label(sp.kind));
+    }
+    if contains_ci(status_label(sp.status_code), lf) {
+        return format!("status: {}", status_label(sp.status_code));
+    }
+    if let Some(d) = match_attrs_detail("attribute", &sp.attributes, lf) {
+        return d;
+    }
+    if let Some(d) = match_attrs_detail("resource", &sp.resource_attrs, lf) {
+        return d;
+    }
+    for ev in &sp.events {
+        if contains_ci(&ev.name, lf) {
+            return format!("event {}", ev.name);
+        }
+        for a in &ev.attributes {
+            if contains_ci(&a.key, lf) || contains_ci(&a.value, lf) {
+                return format!("event {} · {} = {}", ev.name, a.key, a.value);
+            }
+        }
+    }
+    String::new()
+}
+
 pub fn summarize_traces(spans: &[Arc<Span>], filter: &str) -> Vec<TraceSummary> {
     let lf = filter.to_lowercase();
+    let filtering = !lf.is_empty();
     let mut acc: Vec<(TraceAcc, bool)> = Vec::new();
     let mut tmap: HashMap<&str, usize> = HashMap::new();
 
     for sp in spans {
         let tid: &str = &sp.trace_id;
         let matched = span_matches_filter(sp, &lf);
+        let preview = if filtering && matched {
+            Some(SpanMatchPreview {
+                span_id: sp.span_id.clone(),
+                span_name: sp.name.clone(),
+                service_name: sp.service_name.clone(),
+                detail: span_match_detail(sp, &lf),
+            })
+        } else {
+            None
+        };
         if let Some(&ti) = tmap.get(tid) {
             let (a, hit) = &mut acc[ti];
             *hit |= matched;
+            if let Some(pv) = preview {
+                a.matches.push(pv);
+            }
             a.summary.span_count += 1;
             if sp.is_error() {
                 a.summary.err_count += 1;
@@ -237,6 +327,10 @@ pub fn summarize_traces(spans: &[Arc<Span>], filter: &str) -> Vec<TraceSummary> 
         } else {
             tmap.insert(tid, acc.len());
             let is_root = sp.parent_span_id.is_empty();
+            let mut matches = Vec::new();
+            if let Some(pv) = preview {
+                matches.push(pv);
+            }
             acc.push((
                 TraceAcc {
                     summary: TraceSummary {
@@ -247,10 +341,12 @@ pub fn summarize_traces(spans: &[Arc<Span>], filter: &str) -> Vec<TraceSummary> 
                         dur_ns: 0,
                         span_count: 1,
                         err_count: usize::from(sp.is_error()),
+                        matches: Vec::new(),
                     },
                     max_end: sp.end_unix_nano,
                     has_root: is_root,
                     services: vec![sp.service_name.clone()],
+                    matches,
                 },
                 matched,
             ));
@@ -263,6 +359,7 @@ pub fn summarize_traces(spans: &[Arc<Span>], filter: &str) -> Vec<TraceSummary> 
             hit.then(|| TraceSummary {
                 dur_ns: a.max_end.saturating_sub(a.summary.min_start),
                 services_text: a.services.join(", "),
+                matches: a.matches,
                 ..a.summary
             })
         })

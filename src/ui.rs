@@ -416,8 +416,17 @@ fn draw_sort_menu(s: &AppState, p: Pal) -> El {
 
 // ---------------- Trace list ----------------
 
+fn trace_card_height(t: &TraceSummary) -> f32 {
+    if t.matches.is_empty() {
+        78.0
+    } else {
+        101.0 + 26.0 * t.matches.len() as f32
+    }
+}
+
 fn trace_card(t: &TraceSummary, p: Pal) -> El {
     let tid = t.trace_id.clone();
+    let first_sid = t.matches.first().map(|m| m.span_id.clone());
     let cnt_txt = if t.err_count > 0 {
         format!("{} err · {}", t.err_count, plural_spans(t.span_count))
     } else {
@@ -431,67 +440,142 @@ fn trace_card(t: &TraceSummary, p: Pal) -> El {
         t.trace_id.clone()
     };
     let sub_txt = format!("{}  ·  {}", fit_str(&t.services_text, 72), short_tid);
+    let outer_h = trace_card_height(t);
+    let card_h = outer_h - 10.0;
 
-    el()
+    let header = col()
         .w_full()
-        .h(78.0)
-        .pb(10.0)
+        .gap(5.0)
+        .cursor(Cursor::Pointer)
         .child(
-            col()
+            row()
                 .w_full()
-                .h(68.0)
-                .px(12.0)
-                .pt(9.0)
-                .pb(8.0)
-                .gap(5.0)
-                .radius(8.0)
-                .fill(p.card)
-                .border(1.0, p.border)
-                .hover_fill(p.hover)
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut AppState| s.open_trace(&tid))
+                .h(25.0)
+                .gap(10.0)
+                .items_center()
                 .child(
-                    row()
-                        .w_full()
-                        .h(25.0)
-                        .gap(10.0)
-                        .items_center()
-                        .child(
-                            el()
-                                .size(8.0, 8.0)
-                                .radius(4.0)
-                                .fill(if t.err_count > 0 { p.err } else { p.ok }),
-                        )
-                        .child(
-                            text(t.root_name.clone())
-                                .font(f_bold())
-                                .color(p.text)
-                                .truncate()
-                                .grow(1.0)
-                                .shrink(),
-                        )
-                        .child(text(cnt_txt).font(cnt_font).color(cnt_col))
-                        .child(text(fmt_clock_ns(t.min_start)).font(f_mono()).color(p.muted))
-                        .child(text(fmt_dur_ns(t.dur_ns)).font(f_mono_bold()).color(p.text)),
+                    el()
+                        .size(8.0, 8.0)
+                        .radius(4.0)
+                        .fill(if t.err_count > 0 { p.err } else { p.ok }),
                 )
                 .child(
-                    row()
-                        .w_full()
-                        .h(20.0)
-                        .pl(18.0)
-                        .gap(8.0)
-                        .items_center()
-                        .child(
-                            text(sub_txt)
-                                .font(f_small())
-                                .color(p.muted)
-                                .truncate()
-                                .grow(1.0)
-                                .shrink(),
-                        )
-                        .child(text("Open ›").font(f_small()).color(p.muted)),
-                ),
+                    text(t.root_name.clone())
+                        .font(f_bold())
+                        .color(p.text)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(text(cnt_txt).font(cnt_font).color(cnt_col))
+                .child(text(fmt_clock_ns(t.min_start)).font(f_mono()).color(p.muted))
+                .child(text(fmt_dur_ns(t.dur_ns)).font(f_mono_bold()).color(p.text)),
         )
+        .child(
+            row()
+                .w_full()
+                .h(20.0)
+                .pl(18.0)
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text(sub_txt)
+                        .font(f_small())
+                        .color(p.muted)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(text("Open ›").font(f_small()).color(p.muted)),
+        );
+
+    let mut card = col()
+        .w_full()
+        .h(card_h)
+        .px(12.0)
+        .pt(9.0)
+        .pb(8.0)
+        .gap(5.0)
+        .radius(8.0)
+        .fill(p.card)
+        .border(1.0, p.border)
+        .hover_fill(p.hover)
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            s.open_trace_at_span(&tid, first_sid.as_deref(), Some(tx))
+        })
+        .child(header);
+
+    if !t.matches.is_empty() {
+        let mut block = col()
+            .key(format!("match-list-{}", t.trace_id))
+            .w_full()
+            .gap(2.0)
+            .child(
+                row()
+                    .w_full()
+                    .h(18.0)
+                    .pl(18.0)
+                    .gap(6.0)
+                    .items_center()
+                    .child(
+                        text(format!("Matched spans ({})", t.matches.len()))
+                            .font(f_small_bold())
+                            .color(p.accent),
+                    )
+                    .child(
+                        text("click one to open that span")
+                            .font(f_small())
+                            .color(p.dim)
+                            .truncate()
+                            .shrink(),
+                    ),
+            );
+        for m in &t.matches {
+            let mtid = t.trace_id.clone();
+            let msid = m.span_id.clone();
+            block = block.child(
+                row()
+                    .key(format!("match-item-{}-{}", t.trace_id, m.span_id))
+                    .role("button")
+                    .label(format!("Open matched span {} in trace", m.span_name))
+                    .w_full()
+                    .h(24.0)
+                    .pl(10.0)
+                    .pr(4.0)
+                    .gap(8.0)
+                    .items_center()
+                    .radius(4.0)
+                    .fill(p.card)
+                    .hover_fill(p.sel_card_bg)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.open_trace_at_span(&mtid, Some(&msid), Some(tx))
+                    })
+                    .child(text("›").font(f_bold()).color(p.accent).shrink())
+                    .child(
+                        text(format!("{} · {}", m.span_name, m.service_name))
+                            .font(f_small_bold())
+                            .color(p.text)
+                            .truncate()
+                            .max_w(260.0)
+                            .shrink(),
+                    )
+                    .child(
+                        text(m.detail.clone())
+                            .font(f_small())
+                            .color(p.muted)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink(),
+                    )
+                    .child(text("Open ›").font(f_small()).color(p.accent).shrink()),
+            );
+        }
+        card = card.child(block);
+    }
+
+    el().w_full().h(outer_h).pb(10.0).child(card)
 }
 
 fn draw_trace_list(s: &AppState, p: Pal) -> El {
@@ -561,6 +645,13 @@ fn draw_trace_list(s: &AppState, p: Pal) -> El {
 
     let key_items = Arc::clone(&summaries);
     let build_items = summaries;
+    let height_items = Arc::clone(&build_items);
+    let row_h = if s.filter_edit.text.is_empty() {
+        78.0
+    } else {
+        127.0
+    };
+    let version = (s.rev, s.filter_edit.text.clone(), s.sort_mode);
     col()
         .key("trace-list-scroll")
         .w_full()
@@ -571,19 +662,19 @@ fn draw_trace_list(s: &AppState, p: Pal) -> El {
             col()
                 .key("trace-list-rows")
                 .w_full()
-                .virtual_rows_version((
-                    s.rev,
-                    s.filter_edit.text.clone(),
-                    s.sort_mode,
-                ))
+                .virtual_rows_version(version.clone())
                 .virtual_rows(
                     build_items.len(),
-                    78.0,
+                    row_h,
                     move |_: &AppState, i: usize| -> Cow<'_, str> {
                         Cow::Owned(format!("trace-card-{}", key_items[i].trace_id))
                     },
                     move |_: &AppState, i: usize| trace_card(&build_items[i], p),
-                ),
+                )
+                .virtual_row_heights(move |_: &AppState, i: usize| {
+                    trace_card_height(&height_items[i])
+                })
+                .virtual_row_heights_version(version),
         )
 }
 
