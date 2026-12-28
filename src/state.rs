@@ -42,6 +42,7 @@ pub struct AppState {
     pub trace_id: String,
     pub selected_span: String,
     pub selected_map_svc: String,
+    pub copied_key: String,
     pub filter_edit: TextEdit,
     pub sort_mode: SortMode,
     pub sort_open: bool,
@@ -59,6 +60,17 @@ pub struct AppState {
     pub map_view_w: f32,
     pub map_view_h: f32,
     pub wf_card_w: f32,
+    pub detail_w: f32,
+    pub detail_h: f32,
+    pub insp_w: f32,
+    pub insp_drag_base_w: f32,
+    pub map_body_h: f32,
+    pub map_h_drag_base_h: f32,
+    pub map_side_w: f32,
+    pub map_side_drag_base_w: f32,
+    pub list_map_h: f32,
+    pub list_map_drag_base_h: f32,
+    pub list_map_auto_fit: bool,
     pub ingest_port: u16,
     pub ingest_error: Option<String>,
     pub collapse_version: u64,
@@ -75,7 +87,7 @@ impl AppState {
                 (g.snapshot(), g.revision())
             }
         };
-        Self {
+        let mut state = Self {
             store,
             notifier,
             spans,
@@ -84,6 +96,7 @@ impl AppState {
             trace_id: String::new(),
             selected_span: String::new(),
             selected_map_svc: String::new(),
+            copied_key: String::new(),
             filter_edit: TextEdit::default(),
             sort_mode: SortMode::Time,
             sort_open: false,
@@ -101,11 +114,42 @@ impl AppState {
             map_view_w: 1000.0,
             map_view_h: 300.0,
             wf_card_w: 900.0,
+            detail_w: 1440.0,
+            detail_h: 843.0,
+            insp_w: 410.0,
+            insp_drag_base_w: 410.0,
+            map_body_h: 256.0,
+            map_h_drag_base_h: 256.0,
+            map_side_w: 260.0,
+            map_side_drag_base_w: 260.0,
+            list_map_h: 300.0,
+            list_map_drag_base_h: 300.0,
+            list_map_auto_fit: true,
             ingest_port,
             ingest_error: None,
             collapse_version: 0,
             summary_cache: RefCell::new(None),
             rows_cache: RefCell::new(None),
+        };
+        if !state.spans.is_empty() {
+            state.fit_list_map();
+        }
+        state
+    }
+
+    fn fit_list_map(&mut self) {
+        let avail_w = self.map_view_w.max(240.0);
+        let avail_h = self.list_map_h.max(120.0);
+        self.map_zoom = fit_map_zoom(&self.spans, avail_w, avail_h);
+    }
+
+    pub fn set_detail_bounds(&mut self, w: f32, h: f32) {
+        if (self.detail_w - w).abs() > 0.5 || (self.detail_h - h).abs() > 0.5 {
+            self.detail_w = w;
+            self.detail_h = h;
+            if self.screen == AppScreen::List && self.list_map_auto_fit {
+                self.fit_list_map();
+            }
         }
     }
 
@@ -171,6 +215,9 @@ impl AppState {
         };
         self.rev = rev;
         self.spans = snapshot;
+        if self.screen == AppScreen::List && self.list_map_auto_fit {
+            self.fit_list_map();
+        }
         true
     }
 
@@ -200,9 +247,12 @@ impl AppState {
         self.trace_id.clear();
         self.selected_span.clear();
         self.selected_map_svc.clear();
+        self.copied_key.clear();
         self.collapsed.clear();
         self.map_pan_x = 0.0;
         self.map_pan_y = 0.0;
+        self.list_map_auto_fit = true;
+        self.fit_list_map();
     }
 
     pub fn clear_filter(&mut self) {
@@ -226,6 +276,11 @@ impl AppState {
         self.screen = AppScreen::List;
         self.sort_open = false;
         self.trace_id.clear();
+        self.copied_key.clear();
+        self.map_pan_x = 0.0;
+        self.map_pan_y = 0.0;
+        self.list_map_auto_fit = true;
+        self.fit_list_map();
     }
 
     pub fn open_global_map(&mut self) {
@@ -243,6 +298,7 @@ impl AppState {
         let t_spans = trace_spans_of(&self.spans, tid);
         self.selected_span = default_root_span(&t_spans).unwrap_or_default();
         self.selected_map_svc.clear();
+        self.copied_key.clear();
         self.trace_view = TraceView::Both;
         self.collapsed.clear();
         self.collapse_version += 1;
@@ -329,6 +385,7 @@ impl AppState {
         self.uncollapse_ancestors(sid);
         self.highlight_service_for_span(sid);
         self.selected_span = sid.to_string();
+        self.copied_key.clear();
         if let Some(tx) = tx {
             tx.scroll_center(format!("wf-row-{sid}"));
         }
@@ -339,10 +396,13 @@ impl AppState {
             return;
         };
         let tid = self.spans[idx].trace_id.clone();
-        if self.screen == AppScreen::GlobalMap {
+        if self.screen != AppScreen::Trace {
             self.screen = AppScreen::Trace;
+            self.sort_open = false;
             self.trace_id = tid.clone();
             self.trace_view = TraceView::Both;
+            self.collapsed.clear();
+            self.collapse_version += 1;
             let t_spans = trace_spans_of(&self.spans, &tid);
             self.map_zoom = fit_map_zoom(&t_spans, 1080.0, 250.0);
             self.map_pan_x = 0.0;
@@ -351,6 +411,7 @@ impl AppState {
         self.uncollapse_ancestors(sid);
         self.highlight_service_for_span(sid);
         self.selected_span = sid.to_string();
+        self.copied_key.clear();
         if let Some(tx) = tx {
             if self.screen == AppScreen::Trace && self.trace_view != TraceView::Map {
                 tx.scroll_center(format!("wf-row-{sid}"));
@@ -398,10 +459,16 @@ impl AppState {
     }
 
     pub fn zoom_in(&mut self) {
+        if self.screen == AppScreen::List {
+            self.list_map_auto_fit = false;
+        }
         self.map_zoom = (self.map_zoom * 1.25).min(4.0);
     }
 
     pub fn zoom_out(&mut self) {
+        if self.screen == AppScreen::List {
+            self.list_map_auto_fit = false;
+        }
         self.map_zoom = (self.map_zoom / 1.25).max(0.4);
     }
 
@@ -409,6 +476,11 @@ impl AppState {
         self.map_pan_x = 0.0;
         self.map_pan_y = 0.0;
         let scope = self.map_scope_spans();
+        if self.screen == AppScreen::List {
+            self.list_map_auto_fit = true;
+            self.fit_list_map();
+            return;
+        }
         let h = if self.screen == AppScreen::Trace {
             if self.trace_view == TraceView::Both {
                 250.0
@@ -435,6 +507,64 @@ impl AppState {
 
     pub fn col_width_reset(&mut self) {
         self.span_col_w = -1.0;
+    }
+
+    pub fn insp_drag_start(&mut self) {
+        self.insp_drag_base_w = self.insp_w;
+    }
+
+    pub fn insp_drag_move(&mut self, dx: f32) {
+        // The grip sits left of the inspector: dragging left widens the panel.
+        let max_w = (self.detail_w - 420.0).clamp(260.0, 900.0);
+        self.insp_w = (self.insp_drag_base_w - dx).clamp(260.0, max_w);
+    }
+
+    pub fn insp_width_reset(&mut self) {
+        self.insp_w = 410.0;
+    }
+
+    pub fn map_height_drag_start(&mut self) {
+        self.map_h_drag_base_h = self.map_body_h;
+    }
+
+    pub fn map_height_drag_move(&mut self, dy: f32) {
+        let max_h = (self.detail_h - 335.0).clamp(140.0, 700.0);
+        self.map_body_h = (self.map_h_drag_base_h + dy).clamp(140.0, max_h);
+    }
+
+    pub fn map_height_reset(&mut self) {
+        self.map_body_h = 256.0;
+    }
+
+    pub fn map_side_drag_start(&mut self) {
+        self.map_side_drag_base_w = self.map_side_w;
+    }
+
+    pub fn map_side_drag_move(&mut self, dx: f32) {
+        // The grip sits left of the side panel: dragging left widens it.
+        self.map_side_w = (self.map_side_drag_base_w - dx).clamp(180.0, 560.0);
+    }
+
+    pub fn map_side_width_reset(&mut self) {
+        self.map_side_w = 260.0;
+    }
+
+    pub fn list_map_drag_start(&mut self) {
+        self.list_map_drag_base_h = self.list_map_h;
+    }
+
+    pub fn list_map_drag_move(&mut self, dy: f32) {
+        let max_h = (self.detail_h - 330.0).clamp(120.0, 700.0);
+        self.list_map_h = (self.list_map_drag_base_h + dy).clamp(120.0, max_h);
+        if self.list_map_auto_fit {
+            self.fit_list_map();
+        }
+    }
+
+    pub fn list_map_height_reset(&mut self) {
+        self.list_map_h = 300.0;
+        self.list_map_auto_fit = true;
+        self.fit_list_map();
     }
 
     #[cfg(test)]

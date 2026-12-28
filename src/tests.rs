@@ -874,13 +874,20 @@ fn ui_navbar_top_margin_cards_open_both_map_and_waterfall_and_interactions() {
     let theme_rect = rect_of(&rt, "theme-btn");
     assert!(live_rect[1] >= 26.0, "Live button top {} should be >= 26pt", live_rect[1]);
     assert!(theme_rect[1] >= 26.0);
-    assert!(rt.find("gmap-btn").is_some());
+    assert!(rt.find("gmap-btn").is_none(), "Service map button should be removed from the navbar");
     assert!(rt.find("clear-btn").is_some());
     assert!(rt.find("main-search-field").is_some());
 
-    // Filter bar sits below navbar and above trace cards.
+    // Main screen top part shows the service map across all traces.
+    let main_map = rect_of(&rt, "main-map-card");
+    assert!(rt.find("main-map-map-canvas").is_some());
+    assert!(rt.find("main-map-map-side").is_some());
+    assert!(rt.find("main-map-height-grip").is_some());
+    assert!(main_map[1] >= navbar[3]);
+
+    // Filter bar sits below the service map and above trace cards.
     let filter_rect = rect_of(&rt, "main-filter-bar");
-    assert!(filter_rect[1] >= 77.0);
+    assert!(filter_rect[1] >= main_map[1] + main_map[3]);
     let card_rect = rect_of(&rt, "trace-card-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
     assert!(card_rect[1] >= filter_rect[1] + filter_rect[3]);
 
@@ -974,10 +981,12 @@ fn ui_navbar_top_margin_cards_open_both_map_and_waterfall_and_interactions() {
     rt.frame(0.05);
     assert_eq!(rt.state.screen, AppScreen::List);
 
-    // Global map via top navbar, back button returns.
-    click_key(&mut rt, "gmap-btn");
-    assert_eq!(rt.state.screen, AppScreen::GlobalMap);
-    assert!(rt.find("global-map-map-canvas").is_some());
+    // Back on the main screen the service map is still there; clicking a span
+    // in its side panel opens that trace directly.
+    assert!(rt.find("main-map-card").is_some());
+    assert!(rt.find("map-sp-item-0").is_some());
+    click_key(&mut rt, "map-sp-item-0");
+    assert_eq!(rt.state.screen, AppScreen::Trace);
     click_key(&mut rt, "back-btn");
     assert_eq!(rt.state.screen, AppScreen::List);
 
@@ -1059,4 +1068,136 @@ fn ui_sort_dropdown_sorts_by_duration_and_time() {
     rt.frame(0.016);
     assert!(!rt.state.sort_open);
     assert_eq!(rt.state.screen, AppScreen::List);
+}
+
+#[test]
+fn ui_inspector_copy_buttons_copy_each_field_and_reset_feedback_on_selection() {
+    let mut rt = make_ui_rt(make_test_spans());
+    rt.frame(0.0);
+    click_key(&mut rt, "trace-card-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    assert_eq!(rt.state.screen, AppScreen::Trace);
+
+    // One-click copy controls exist for the whole span, metadata rows,
+    // span attributes, and resource attributes.
+    for key in [
+        "copy-span-all",
+        "copy-meta-duration",
+        "copy-meta-start-offset",
+        "copy-meta-start-time",
+        "copy-meta-trace-id",
+        "copy-meta-span-id",
+        "copy-meta-scope",
+        "copy-status-message",
+        "copy-attr-0",
+        "copy-res-0",
+    ] {
+        assert!(rt.find(key).is_some(), "missing copy control {key}");
+    }
+
+    click_key(&mut rt, "copy-meta-trace-id");
+    assert_eq!(rt.state.copied_key, "copy-meta-trace-id");
+    click_key(&mut rt, "copy-attr-0");
+    assert_eq!(rt.state.copied_key, "copy-attr-0");
+    click_key(&mut rt, "copy-span-all");
+    assert_eq!(rt.state.copied_key, "copy-span-all");
+    assert_eq!(rt.state.screen, AppScreen::Trace);
+
+    // Selecting another span clears the previous copy feedback.
+    rt.state.select_span("child0000000002", None);
+    rt.frame(0.016);
+    assert_eq!(rt.state.copied_key, "");
+    assert_eq!(rt.state.selected_span, "child0000000002");
+}
+
+fn drag_key(rt: &mut Runtime<AppState>, key: &str, dx: f32, dy: f32) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("element '{key}' not found"));
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + dx * 0.5, y + dy * 0.5);
+    rt.pointer_move(x + dx, y + dy);
+    rt.frame(0.016);
+    rt.pointer_up(x + dx, y + dy);
+    rt.frame(0.032);
+}
+
+fn double_click_key(rt: &mut Runtime<AppState>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("element '{key}' not found"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+}
+
+#[test]
+fn ui_detail_panels_resize_inspector_map_height_and_map_side_panel() {
+    let mut rt = make_ui_rt(make_test_spans());
+    rt.frame(0.0);
+
+    // Main-screen service map height is resizable too, and double-click resets it.
+    let before_main_map = rect_of(&rt, "main-map-card")[3];
+    assert!((before_main_map - 358.0).abs() < 1.0);
+    drag_key(&mut rt, "main-map-height-grip", 0.0, 80.0);
+    assert!((rt.state.list_map_h - 380.0).abs() < 1.0);
+    assert!((rect_of(&rt, "main-map-card")[3] - (before_main_map + 80.0)).abs() < 2.0);
+    double_click_key(&mut rt, "main-map-height-grip");
+    assert!((rt.state.list_map_h - 300.0).abs() < 1.0);
+    assert!((rect_of(&rt, "main-map-card")[3] - 358.0).abs() < 2.0);
+
+    click_key(&mut rt, "trace-card-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    assert_eq!(rt.state.screen, AppScreen::Trace);
+    assert_eq!(rt.state.trace_view, TraceView::Both);
+    assert!(rt.find("insp-width-grip").is_some());
+    assert!(rt.find("map-height-grip").is_some());
+    assert!(rt.find("trace-map-side-grip").is_some());
+
+    // Bottom-right inspector panel: drag its left grip to widen it; waterfall shrinks to match.
+    let before_insp = rect_of(&rt, "inspector-scroll")[2];
+    let before_wf = rect_of(&rt, "wf-col")[2];
+    assert!((before_insp - 410.0).abs() < 1.0);
+    drag_key(&mut rt, "insp-width-grip", -120.0, 0.0);
+    assert!((rt.state.insp_w - (before_insp + 120.0)).abs() < 1.0);
+    assert!((rect_of(&rt, "inspector-scroll")[2] - (before_insp + 120.0)).abs() < 2.0);
+    assert!((rect_of(&rt, "wf-col")[2] - (before_wf - 120.0)).abs() < 3.0);
+
+    // The waterfall header and rows still agree after the inspector resize.
+    let head_name = rect_of(&rt, "wf-head-name")[2];
+    for e in rt.elements() {
+        if e.key.as_deref() == Some("wf-row-name") {
+            assert!((e.rect[2] - head_name).abs() < 1.0, "row width {} != header {}", e.rect[2], head_name);
+        }
+    }
+
+    // Double-clicking the grip resets the inspector width.
+    double_click_key(&mut rt, "insp-width-grip");
+    assert!((rt.state.insp_w - 410.0).abs() < 1.0);
+    assert!((rect_of(&rt, "inspector-scroll")[2] - 410.0).abs() < 1.0);
+
+    // Service map panel: drag the horizontal grip down to make the map taller.
+    let before_card_h = rect_of(&rt, "trace-map-card")[3];
+    let before_canvas_h = rect_of(&rt, "trace-map-map-canvas")[3];
+    assert!((before_card_h - 314.0).abs() < 1.0);
+    drag_key(&mut rt, "map-height-grip", 0.0, 100.0);
+    assert!((rt.state.map_body_h - 356.0).abs() < 1.0);
+    assert!((rect_of(&rt, "trace-map-card")[3] - (before_card_h + 100.0)).abs() < 2.0);
+    assert!((rect_of(&rt, "trace-map-map-canvas")[3] - (before_canvas_h + 100.0)).abs() < 2.0);
+    // Inspector stays visible and the waterfall gets the remaining height.
+    assert!(rect_of(&rt, "inspector-scroll")[3] > 100.0);
+    assert!(rect_of(&rt, "wf-col")[3] > 100.0);
+
+    double_click_key(&mut rt, "map-height-grip");
+    assert!((rt.state.map_body_h - 256.0).abs() < 1.0);
+    assert!((rect_of(&rt, "trace-map-card")[3] - 314.0).abs() < 2.0);
+
+    // Service map side panel: drag its left grip to widen it; the map canvas yields space.
+    let before_side = rect_of(&rt, "trace-map-map-side")[2];
+    let before_map_canvas_w = rect_of(&rt, "trace-map-map-canvas")[2];
+    assert!((before_side - 260.0).abs() < 1.0);
+    drag_key(&mut rt, "trace-map-side-grip", -80.0, 0.0);
+    assert!((rt.state.map_side_w - 340.0).abs() < 1.0);
+    assert!((rect_of(&rt, "trace-map-map-side")[2] - (before_side + 80.0)).abs() < 2.0);
+    assert!((rect_of(&rt, "trace-map-map-canvas")[2] - (before_map_canvas_w - 80.0)).abs() < 3.0);
+
+    double_click_key(&mut rt, "trace-map-side-grip");
+    assert!((rt.state.map_side_w - 260.0).abs() < 1.0);
+    assert!((rect_of(&rt, "trace-map-map-side")[2] - 260.0).abs() < 1.0);
 }

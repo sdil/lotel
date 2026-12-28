@@ -202,21 +202,6 @@ fn draw_top_header(s: &AppState, p: Pal, traces_count: usize) -> El {
             btn("theme-btn", theme_txt, p, false)
                 .on_press(|s: &mut AppState, tx: &mut Tx| s.toggle_theme(tx)),
         )
-        .child(
-            btn(
-                "gmap-btn",
-                "Service map",
-                p,
-                s.screen == AppScreen::GlobalMap,
-            )
-            .on_press(|s: &mut AppState| {
-                if s.screen == AppScreen::GlobalMap {
-                    s.back();
-                } else {
-                    s.open_global_map();
-                }
-            }),
-        )
         .child(btn("clear-btn", "Clear", p, false).on_press(|s: &mut AppState| s.clear()));
 
     if let Some(err) = &s.ingest_error {
@@ -566,7 +551,47 @@ fn find_selected_ix(trace_spans: &[Arc<Span>], sel_sid: &str) -> Option<usize> {
     Some(0)
 }
 
-fn meta_row(label: &str, value: String, p: Pal) -> El {
+fn copy_chip(
+    ui_key: String,
+    payload: String,
+    aria: String,
+    copied: bool,
+    p: Pal,
+) -> El {
+    let state_key = ui_key.clone();
+    el()
+        .key(ui_key)
+        .role("button")
+        .label(format!("Copy {aria}"))
+        .w(42.0)
+        .h(22.0)
+        .center()
+        .radius(4.0)
+        .fill(if copied { p.sel_card_bg } else { p.card })
+        .border(1.0, if copied { p.ok } else { p.border })
+        .hover_fill(p.hover)
+        .cursor(Cursor::Pointer)
+        .focusable(true)
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            tx.copy(payload.clone());
+            s.copied_key = state_key.clone();
+        })
+        .child(
+            text(if copied { "\u{2713}" } else { "Copy" })
+                .font(TextStyle::new(if copied { 12.0 } else { 10.0 }, 600.0))
+                .color(if copied { p.ok } else { p.muted }),
+        )
+}
+
+fn meta_row(
+    copy_key: String,
+    label: &str,
+    value: String,
+    copied_key: &str,
+    p: Pal,
+) -> El {
+    let copied = copied_key == copy_key;
+    let payload = value.clone();
     row()
         .w_full()
         .items_start()
@@ -587,9 +612,70 @@ fn meta_row(label: &str, value: String, p: Pal) -> El {
                 .grow(1.0)
                 .shrink(),
         )
+        .child(copy_chip(
+            copy_key,
+            payload,
+            label.to_string(),
+            copied,
+            p,
+        ))
 }
 
-fn kv_section(key: &str, title: String, attrs: &[Attr], p: Pal) -> El {
+fn attr_kv_row(
+    row_key: String,
+    copy_key: String,
+    a: &Attr,
+    key_w: f32,
+    key_lines: usize,
+    val_lines: usize,
+    indent: f32,
+    copied_key: &str,
+    p: Pal,
+) -> El {
+    let copied = copied_key == copy_key;
+    let payload = a.value.clone();
+    row()
+        .key(row_key)
+        .w_full()
+        .pl(indent)
+        .items_start()
+        .gap(8.0)
+        .py(2.0)
+        .child(
+            text(a.key.clone())
+                .font(f_small())
+                .color(p.muted)
+                .wrap()
+                .max_lines(key_lines)
+                .w(key_w)
+                .shrink(),
+        )
+        .child(
+            text(a.value.clone())
+                .font(f_mono())
+                .color(p.text)
+                .wrap()
+                .max_lines(val_lines)
+                .grow(1.0)
+                .shrink(),
+        )
+        .child(copy_chip(
+            copy_key,
+            payload,
+            format!("{} value", a.key),
+            copied,
+            p,
+        ))
+}
+
+fn kv_section(
+    key: &str,
+    copy_prefix: &str,
+    title: String,
+    attrs: &[Attr],
+    copied_key: &str,
+    p: Pal,
+) -> El {
     let mut c = col().key(key.to_string()).w_full().gap(3.0).pt(6.0).child(
         text(title)
             .font(f_sec())
@@ -601,35 +687,77 @@ fn kv_section(key: &str, title: String, attrs: &[Attr], p: Pal) -> El {
         c = c.child(text("none").font(f_small()).color(p.dim).h(20.0));
     } else {
         for (i, a) in attrs.iter().enumerate() {
-            c = c.child(
-                row()
-                    .key(format!("kv-{i}"))
-                    .w_full()
-                    .items_start()
-                    .gap(8.0)
-                    .py(2.0)
-                    .child(
-                        text(a.key.clone())
-                            .font(f_small())
-                            .color(p.muted)
-                            .wrap()
-                            .max_lines(3)
-                            .w(136.0)
-                            .shrink(),
-                    )
-                    .child(
-                        text(a.value.clone())
-                            .font(f_mono())
-                            .color(p.text)
-                            .wrap()
-                            .max_lines(6)
-                            .grow(1.0)
-                            .shrink(),
-                    ),
-            );
+            let copy_key = format!("copy-{copy_prefix}-{i}");
+            c = c.child(attr_kv_row(
+                format!("kv-{i}"),
+                copy_key,
+                a,
+                136.0,
+                3,
+                6,
+                0.0,
+                copied_key,
+                p,
+            ));
         }
     }
     c
+}
+
+fn attr_block_text(attrs: &[Attr], indent: &str) -> String {
+    if attrs.is_empty() {
+        return format!("{indent}(none)\n");
+    }
+    let mut out = String::new();
+    for a in attrs {
+        out.push_str(&format!("{indent}{}: {}\n", a.key, a.value));
+    }
+    out
+}
+
+fn span_copy_text(sp: &Span, tmin: u64) -> String {
+    let offset_ns = sp.start_unix_nano.saturating_sub(tmin);
+    let mut out = String::new();
+    out.push_str(&format!("name: {}\n", sp.name));
+    out.push_str(&format!("service: {}\n", sp.service_name));
+    out.push_str(&format!(
+        "status: {}{}\n",
+        status_label(sp.status_code),
+        if sp.status_message.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", sp.status_message)
+        }
+    ));
+    out.push_str(&format!("kind: {}\n", kind_label(sp.kind)));
+    out.push_str(&format!("duration: {}\n", fmt_dur_ns(sp.duration_ns)));
+    out.push_str(&format!("start_offset: +{}\n", fmt_dur_ns(offset_ns)));
+    out.push_str(&format!("start_time: {}\n", fmt_clock_ns(sp.start_unix_nano)));
+    out.push_str(&format!("trace_id: {}\n", sp.trace_id));
+    out.push_str(&format!("span_id: {}\n", sp.span_id));
+    if !sp.parent_span_id.is_empty() {
+        out.push_str(&format!("parent_span_id: {}\n", sp.parent_span_id));
+    }
+    out.push_str(&format!(
+        "scope: {}\n",
+        if sp.scope_name.is_empty() { "-" } else { &sp.scope_name }
+    ));
+    out.push_str(&format!("\nattributes ({}):\n", sp.attributes.len()));
+    out.push_str(&attr_block_text(&sp.attributes, "  "));
+    if !sp.events.is_empty() {
+        out.push_str(&format!("\nevents ({}):\n", sp.events.len()));
+        for ev in &sp.events {
+            let ev_off = ev.time_unix_nano.saturating_sub(sp.start_unix_nano);
+            out.push_str(&format!("  {} (+{})\n", ev.name, fmt_dur_ns(ev_off)));
+            out.push_str(&attr_block_text(&ev.attributes, "    "));
+        }
+    }
+    out.push_str(&format!(
+        "\nresource attributes ({}):\n",
+        sp.resource_attrs.len()
+    ));
+    out.push_str(&attr_block_text(&sp.resource_attrs, "  "));
+    out
 }
 
 fn draw_span_inspector(
@@ -654,14 +782,30 @@ fn draw_span_inspector(
         } else {
             p.muted
         };
+        let all_copy = span_copy_text(sp, tmin);
         body = body
             .child(
-                text(sp.name.clone())
-                    .key("insp-name")
-                    .font(f_title())
-                    .color(p.text)
-                    .wrap()
-                    .w_full(),
+                row()
+                    .key("insp-header")
+                    .w_full()
+                    .gap(8.0)
+                    .items_start()
+                    .child(
+                        text(sp.name.clone())
+                            .key("insp-name")
+                            .font(f_title())
+                            .color(p.text)
+                            .wrap()
+                            .grow(1.0)
+                            .shrink(),
+                    )
+                    .child(copy_chip(
+                        "copy-span-all".to_string(),
+                        all_copy,
+                        "all span data".to_string(),
+                        s.copied_key == "copy-span-all",
+                        p,
+                    )),
             )
             .child(
                 text(format!(
@@ -686,34 +830,81 @@ fn draw_span_inspector(
                     .radius(6.0)
                     .fill(p.err_bg)
                     .child(
-                        text(sp.status_message.clone())
-                            .font(f_small())
-                            .color(p.err)
-                            .wrap()
-                            .w_full(),
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .items_start()
+                            .child(
+                                text(sp.status_message.clone())
+                                    .font(f_small())
+                                    .color(p.err)
+                                    .wrap()
+                                    .grow(1.0)
+                                    .shrink(),
+                            )
+                            .child(copy_chip(
+                                "copy-status-message".to_string(),
+                                sp.status_message.clone(),
+                                "status message".to_string(),
+                                s.copied_key == "copy-status-message",
+                                p,
+                            )),
                     ),
             );
         }
 
         let offset_ns = sp.start_unix_nano.saturating_sub(tmin);
+        let scope_txt = if sp.scope_name.is_empty() {
+            "-".to_string()
+        } else {
+            sp.scope_name.clone()
+        };
         body = body.child(
             col()
                 .key("insp-meta")
                 .w_full()
                 .pt(4.0)
                 .gap(1.0)
-                .child(meta_row("Duration", fmt_dur_ns(sp.duration_ns), p))
-                .child(meta_row("Start offset", format!("+{}", fmt_dur_ns(offset_ns)), p))
-                .child(meta_row("Start time", fmt_clock_ns(sp.start_unix_nano), p))
-                .child(meta_row("trace_id", sp.trace_id.clone(), p))
-                .child(meta_row("span_id", sp.span_id.clone(), p))
                 .child(meta_row(
+                    "copy-meta-duration".to_string(),
+                    "Duration",
+                    fmt_dur_ns(sp.duration_ns),
+                    &s.copied_key,
+                    p,
+                ))
+                .child(meta_row(
+                    "copy-meta-start-offset".to_string(),
+                    "Start offset",
+                    format!("+{}", fmt_dur_ns(offset_ns)),
+                    &s.copied_key,
+                    p,
+                ))
+                .child(meta_row(
+                    "copy-meta-start-time".to_string(),
+                    "Start time",
+                    fmt_clock_ns(sp.start_unix_nano),
+                    &s.copied_key,
+                    p,
+                ))
+                .child(meta_row(
+                    "copy-meta-trace-id".to_string(),
+                    "trace_id",
+                    sp.trace_id.clone(),
+                    &s.copied_key,
+                    p,
+                ))
+                .child(meta_row(
+                    "copy-meta-span-id".to_string(),
+                    "span_id",
+                    sp.span_id.clone(),
+                    &s.copied_key,
+                    p,
+                ))
+                .child(meta_row(
+                    "copy-meta-scope".to_string(),
                     "Scope",
-                    if sp.scope_name.is_empty() {
-                        "-".to_string()
-                    } else {
-                        sp.scope_name.clone()
-                    },
+                    scope_txt,
+                    &s.copied_key,
                     p,
                 )),
         );
@@ -731,8 +922,10 @@ fn draw_span_inspector(
 
         body = body.child(kv_section(
             "sec-attrs",
+            "attr",
             format!("Attributes ({})", sp.attributes.len()),
             &sp.attributes,
+            &s.copied_key,
             p,
         ));
 
@@ -749,40 +942,42 @@ fn draw_span_inspector(
                 );
             for (ei, ev) in sp.events.iter().enumerate() {
                 let ev_off = ev.time_unix_nano.saturating_sub(sp.start_unix_nano);
+                let ev_copy_key = format!("copy-event-{ei}-name");
+                let ev_payload = format!("{} (+{})", ev.name, fmt_dur_ns(ev_off));
                 let mut ev_box = col().w_full().gap(2.0).pt(2.0).child(
-                    text(format!("{}  (+{})", ev.name, fmt_dur_ns(ev_off)))
-                        .font(f_small_bold())
-                        .color(p.text)
-                        .wrap()
-                        .w_full(),
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_start()
+                        .child(
+                            text(ev_payload.clone())
+                                .font(f_small_bold())
+                                .color(p.text)
+                                .wrap()
+                                .grow(1.0)
+                                .shrink(),
+                        )
+                        .child(copy_chip(
+                            ev_copy_key.clone(),
+                            ev_payload,
+                            format!("event {} name", ev.name),
+                            s.copied_key == ev_copy_key,
+                            p,
+                        )),
                 );
-                for a in &ev.attributes {
-                    ev_box = ev_box.child(
-                        row()
-                            .w_full()
-                            .pl(12.0)
-                            .items_start()
-                            .gap(8.0)
-                            .py(1.0)
-                            .child(
-                                text(a.key.clone())
-                                    .font(f_small())
-                                    .color(p.muted)
-                                    .wrap()
-                                    .max_lines(2)
-                                    .w(124.0)
-                                    .shrink(),
-                            )
-                            .child(
-                                text(a.value.clone())
-                                    .font(f_mono())
-                                    .color(p.text)
-                                    .wrap()
-                                    .max_lines(5)
-                                    .grow(1.0)
-                                    .shrink(),
-                            ),
-                    );
+                for (ai, a) in ev.attributes.iter().enumerate() {
+                    let copy_key = format!("copy-event-{ei}-attr-{ai}");
+                    ev_box = ev_box.child(attr_kv_row(
+                        format!("ev-{ei}-attr-{ai}"),
+                        copy_key,
+                        a,
+                        124.0,
+                        2,
+                        5,
+                        12.0,
+                        &s.copied_key,
+                        p,
+                    ));
                 }
                 ev_col = ev_col.child(el().key(format!("ev-{ei}")).w_full().child(ev_box));
             }
@@ -791,8 +986,10 @@ fn draw_span_inspector(
 
         body = body.child(kv_section(
             "sec-res",
+            "res",
             format!("Resource attributes ({})", sp.resource_attrs.len()),
             &sp.resource_attrs,
+            &s.copied_key,
             p,
         ));
     } else {
@@ -806,9 +1003,12 @@ fn draw_span_inspector(
         );
     }
 
+    let insp_w = s
+        .insp_w
+        .clamp(260.0, (s.detail_w - 420.0).clamp(260.0, 900.0));
     col()
         .key("inspector-scroll")
-        .w(410.0)
+        .w(insp_w)
         .h_full()
         .fill(p.card)
         .border(1.0, p.border)
@@ -846,6 +1046,134 @@ fn col_grip(key: &str, p: Pal, auto_name_w: f32) -> El {
         })
         .on_double_press(|s: &mut AppState, tx: &mut Tx| {
             s.col_width_reset();
+            tx.instant();
+        })
+}
+
+fn insp_width_grip(p: Pal) -> El {
+    el()
+        .key("insp-width-grip")
+        .role("separator")
+        .label("Resize span inspector")
+        .w(10.0)
+        .h_full()
+        .center()
+        .cursor(Cursor::ResizeEw)
+        .hit_slop(2.0)
+        .child(el().w(2.0).h(32.0).radius(1.0).fill(p.border))
+        .on_drag(|s: &mut AppState, d: &mut Drag, tx: &mut Tx| match d.phase {
+            Phase::Down => {
+                if d.clicks >= 2 {
+                    s.insp_width_reset();
+                } else {
+                    s.insp_drag_start();
+                }
+                tx.instant();
+            }
+            Phase::Move => {
+                s.insp_drag_move(d.dx);
+                tx.instant();
+            }
+            _ => {}
+        })
+        .on_double_press(|s: &mut AppState, tx: &mut Tx| {
+            s.insp_width_reset();
+            tx.instant();
+        })
+}
+
+fn map_height_grip(p: Pal) -> El {
+    el()
+        .key("map-height-grip")
+        .role("separator")
+        .label("Resize service map height")
+        .w_full()
+        .h(10.0)
+        .center()
+        .cursor(Cursor::ResizeNs)
+        .hit_slop(2.0)
+        .child(el().w(56.0).h(4.0).radius(2.0).fill(p.border))
+        .on_drag(|s: &mut AppState, d: &mut Drag, tx: &mut Tx| match d.phase {
+            Phase::Down => {
+                if d.clicks >= 2 {
+                    s.map_height_reset();
+                } else {
+                    s.map_height_drag_start();
+                }
+                tx.instant();
+            }
+            Phase::Move => {
+                s.map_height_drag_move(d.dy);
+                tx.instant();
+            }
+            _ => {}
+        })
+        .on_double_press(|s: &mut AppState, tx: &mut Tx| {
+            s.map_height_reset();
+            tx.instant();
+        })
+}
+
+fn main_map_height_grip(p: Pal) -> El {
+    el()
+        .key("main-map-height-grip")
+        .role("separator")
+        .label("Resize service map height")
+        .w_full()
+        .h(10.0)
+        .center()
+        .cursor(Cursor::ResizeNs)
+        .hit_slop(2.0)
+        .child(el().w(56.0).h(4.0).radius(2.0).fill(p.border))
+        .on_drag(|s: &mut AppState, d: &mut Drag, tx: &mut Tx| match d.phase {
+            Phase::Down => {
+                if d.clicks >= 2 {
+                    s.list_map_height_reset();
+                } else {
+                    s.list_map_drag_start();
+                }
+                tx.instant();
+            }
+            Phase::Move => {
+                s.list_map_drag_move(d.dy);
+                tx.instant();
+            }
+            _ => {}
+        })
+        .on_double_press(|s: &mut AppState, tx: &mut Tx| {
+            s.list_map_height_reset();
+            tx.instant();
+        })
+}
+
+fn map_side_grip(prefix: &str, p: Pal) -> El {
+    el()
+        .key(format!("{prefix}-side-grip"))
+        .role("separator")
+        .label("Resize service map side panel")
+        .w(10.0)
+        .h_full()
+        .center()
+        .cursor(Cursor::ResizeEw)
+        .hit_slop(2.0)
+        .child(el().w(2.0).h(32.0).radius(1.0).fill(p.border))
+        .on_drag(|s: &mut AppState, d: &mut Drag, tx: &mut Tx| match d.phase {
+            Phase::Down => {
+                if d.clicks >= 2 {
+                    s.map_side_width_reset();
+                } else {
+                    s.map_side_drag_start();
+                }
+                tx.instant();
+            }
+            Phase::Move => {
+                s.map_side_drag_move(d.dx);
+                tx.instant();
+            }
+            _ => {}
+        })
+        .on_double_press(|s: &mut AppState, tx: &mut Tx| {
+            s.map_side_width_reset();
             tx.instant();
         })
 }
@@ -1212,6 +1540,12 @@ fn map_pan_drag(s: &mut AppState, d: &mut Drag, tx: &mut Tx) {
             s.map_drag_base_y = s.map_pan_y;
         }
         Phase::Move | Phase::Up => {
+            if s.screen == AppScreen::List
+                && (s.map_pan_x != s.map_drag_base_x + d.dx
+                    || s.map_pan_y != s.map_drag_base_y + d.dy)
+            {
+                s.list_map_auto_fit = false;
+            }
             s.map_pan_x = s.map_drag_base_x + d.dx;
             s.map_pan_y = s.map_drag_base_y + d.dy;
             tx.instant();
@@ -1227,6 +1561,11 @@ fn map_wheel(s: &mut AppState, ev: WheelEvent, tx: &mut Tx) -> bool {
             s.zoom_out();
         }
     } else {
+        if ev.dx != 0.0 || ev.dy != 0.0 {
+            if s.screen == AppScreen::List {
+                s.list_map_auto_fit = false;
+            }
+        }
         s.map_pan_x += ev.dx;
         s.map_pan_y += ev.dy;
     }
@@ -1491,9 +1830,10 @@ fn draw_map_side_panel(
         );
     }
 
+    let side_w = s.map_side_w.clamp(180.0, 560.0);
     col()
         .key(format!("{prefix}-map-side"))
-        .w(260.0)
+        .w(side_w)
         .h_full()
         .fill(p.card)
         .border(if has_explicit { 1.6 } else { 1.0 }, if has_explicit { p.accent } else { p.border })
@@ -1538,6 +1878,9 @@ fn draw_map_body(
             if (s.map_view_w - r[2]).abs() > 0.5 || (s.map_view_h - r[3]).abs() > 0.5 {
                 s.map_view_w = r[2];
                 s.map_view_h = r[3];
+                if s.screen == AppScreen::List && s.list_map_auto_fit {
+                    s.zoom_reset();
+                }
             }
         })
         .on_drag(map_pan_drag)
@@ -1598,25 +1941,28 @@ fn draw_map_body(
         );
     }
 
-    let mut r = row().w_full().gap(8.0).child(viewport);
+    let mut r = row().w_full().gap(0.0).child(viewport);
     if let Some(h) = fixed_h {
         r = r.h(h);
     } else {
         r = r.grow(1.0).min_h(0.0);
     }
-    r.child(draw_map_side_panel(
-        s,
-        p,
-        &layout,
-        &scope_spans,
-        preferred_svc,
-        prefix,
-    ))
+    r.child(map_side_grip(prefix, p))
+        .child(draw_map_side_panel(
+            s,
+            p,
+            &layout,
+            &scope_spans,
+            preferred_svc,
+            prefix,
+        ))
 }
 
 fn draw_trace_map_card(s: &AppState, p: Pal, trace_spans: Arc<Vec<Arc<Span>>>) -> El {
     let is_map_only = s.trace_view == TraceView::Map;
-    let body_h: Option<f32> = if is_map_only { None } else { Some(256.0) };
+    let max_body_h = (s.detail_h - 335.0).max(140.0);
+    let eff_body_h = s.map_body_h.clamp(140.0, max_body_h);
+    let body_h: Option<f32> = if is_map_only { None } else { Some(eff_body_h) };
     let root_svc = root_service_name(&trace_spans);
 
     let card = col()
@@ -1661,9 +2007,53 @@ fn draw_trace_map_card(s: &AppState, p: Pal, trace_spans: Arc<Vec<Arc<Span>>>) -
             .min_h(0.0)
             .h_full()
     } else {
-        // Inner height: header 32 + gap 6 + body 256 + vertical padding 20 = 314.
-        card.mx(14.0).mt(4.0).mb(2.0).h(314.0)
+        // Inner height: header 32 + gap 6 + body + vertical padding 20.
+        card.mx(14.0).mt(4.0).mb(2.0).h(eff_body_h + 58.0)
     }
+}
+
+fn draw_main_map_card(s: &AppState, p: Pal) -> El {
+    let max_body_h = (s.detail_h - 330.0).max(120.0);
+    let eff_h = s.list_map_h.clamp(120.0, max_body_h);
+    let scope = Arc::new(s.spans.as_ref().clone());
+    col()
+        .key("main-map-card")
+        .mx(14.0)
+        .mt(4.0)
+        .mb(2.0)
+        .px(14.0)
+        .py(10.0)
+        .gap(6.0)
+        .fill(p.card)
+        .border(1.0, p.border)
+        .radius(8.0)
+        .clip_rounded(8.0)
+        .h(eff_h + 58.0)
+        .child(
+            row()
+                .w_full()
+                .h(32.0)
+                .gap(10.0)
+                .items_center()
+                .child(text("Service map").font(f_bold()).color(p.text))
+                .child(
+                    text("all traces · labels = calls (red = errors) · click node · drag to pan")
+                        .font(f_small())
+                        .color(p.muted)
+                        .truncate()
+                        .shrink(),
+                )
+                .child(spacer())
+                .child(draw_map_zoom_controls("main", s, p)),
+        )
+        .child(draw_map_body(
+            s,
+            p,
+            scope,
+            "",
+            Some(eff_h),
+            "main-map",
+        ))
 }
 
 // ---------------- Screens ----------------
@@ -1748,11 +2138,17 @@ fn draw_trace_detail(s: &AppState, p: Pal, cx: &Cx<AppState>) -> El {
         .min_h(0.0)
         .gap(2.0)
         .fill(p.bg)
+        .on_layout(|s: &mut AppState, r: [f32; 4]| {
+            s.set_detail_bounds(r[2], r[3]);
+        })
         .child(toolbar)
         .child(meta);
 
     if s.trace_view == TraceView::Map || s.trace_view == TraceView::Both {
         root = root.child(draw_trace_map_card(s, p, Arc::clone(&trace_spans)));
+    }
+    if s.trace_view == TraceView::Both {
+        root = root.child(map_height_grip(p));
     }
 
     if s.trace_view == TraceView::Waterfall || s.trace_view == TraceView::Both {
@@ -1765,7 +2161,7 @@ fn draw_trace_detail(s: &AppState, p: Pal, cx: &Cx<AppState>) -> El {
                 .px(14.0)
                 .pt(4.0)
                 .pb(12.0)
-                .gap(10.0)
+                .gap(0.0)
                 .child(draw_waterfall(
                     s,
                     p,
@@ -1774,6 +2170,7 @@ fn draw_trace_detail(s: &AppState, p: Pal, cx: &Cx<AppState>) -> El {
                     tmin,
                     tmax,
                 ))
+                .child(insp_width_grip(p))
                 .child(draw_span_inspector(s, p, trace_spans.as_slice(), tmin)),
         );
     }
@@ -1846,8 +2243,21 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     match s.screen {
         AppScreen::List => {
             let matching = s.filtered_summaries().len();
-            root = root.child(draw_filter_bar(s, p, matching));
-            root = root.child(draw_trace_list(s, p));
+            root = root.child(
+                col()
+                    .key("list-root")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .gap(0.0)
+                    .on_layout(|s: &mut AppState, r: [f32; 4]| {
+                        s.set_detail_bounds(r[2], r[3]);
+                    })
+                    .child(draw_main_map_card(s, p))
+                    .child(main_map_height_grip(p))
+                    .child(draw_filter_bar(s, p, matching))
+                    .child(draw_trace_list(s, p)),
+            );
         }
         AppScreen::Trace => {
             root = root.child(draw_trace_detail(s, p, cx));
