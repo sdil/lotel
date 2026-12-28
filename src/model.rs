@@ -136,20 +136,26 @@ impl Serialize for SpanSer<'_> {
     }
 }
 
-pub fn encode_spans_json(spans: &[Arc<Span>]) -> Vec<u8> {
-    struct List<'a>(&'a [Arc<Span>]);
-    impl Serialize for List<'_> {
-        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            struct Item<'b>(&'b Arc<Span>);
-            impl Serialize for Item<'_> {
-                fn serialize<S2: Serializer>(&self, ser: S2) -> Result<S2::Ok, S2::Error> {
-                    SpanSer(self.0).serialize(ser)
-                }
+struct SpansListJson<'a>(&'a [Arc<Span>]);
+
+impl Serialize for SpansListJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct Item<'b>(&'b Arc<Span>);
+        impl Serialize for Item<'_> {
+            fn serialize<S2: Serializer>(&self, ser: S2) -> Result<S2::Ok, S2::Error> {
+                SpanSer(self.0).serialize(ser)
             }
-            serializer.collect_seq(self.0.iter().map(Item))
         }
+        serializer.collect_seq(self.0.iter().map(Item))
     }
-    serde_json::to_vec(&List(spans)).unwrap_or_else(|_| b"[]".to_vec())
+}
+
+pub fn encode_spans_json(spans: &[Arc<Span>]) -> Vec<u8> {
+    serde_json::to_vec(&SpansListJson(spans)).unwrap_or_else(|_| b"[]".to_vec())
+}
+
+pub fn encode_spans_json_pretty(spans: &[Arc<Span>]) -> Vec<u8> {
+    serde_json::to_vec_pretty(&SpansListJson(spans)).unwrap_or_else(|_| b"[]".to_vec())
 }
 
 /// In-memory span store with a 50,000-span cap and cheap O(1) immutable snapshots.
@@ -190,6 +196,16 @@ impl Store {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Removes any existing spans belonging to the given trace IDs, then adds
+    /// `incoming` (used when loading a saved trace file so reloading replaces
+    /// rather than duplicates the trace).
+    pub fn add_replacing_traces(&mut self, replace_ids: &std::collections::HashSet<String>, incoming: Vec<Span>) {
+        if !replace_ids.is_empty() {
+            self.buf.retain(|sp| !replace_ids.contains(&sp.trace_id));
+        }
+        self.add_all(incoming);
     }
 
     pub fn add_all(&mut self, mut incoming: Vec<Span>) {

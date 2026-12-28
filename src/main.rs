@@ -1,3 +1,4 @@
+mod export;
 mod model;
 mod otlp;
 mod server;

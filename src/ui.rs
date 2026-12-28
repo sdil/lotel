@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use rune::tok::type_;
 use rune::{
-    Align, Color, Cursor, Cx, Drag, El, Key, KeyEvent, MagnifyEvent, Phase, ScrollSpec, Shape, Side,
-    TextStyle, Tx, WheelEvent, canvas, col, el, row, spacer, text, text_input,
+    Align, Color, Cursor, Cx, Drag, El, FileDialogOptions, Key, KeyEvent, MagnifyEvent, Phase,
+    ScrollSpec, Shape, Side, TextStyle, Tx, WheelEvent, canvas, col, el, row, spacer, text,
+    text_input,
 };
 
 use crate::model::{Attr, Span, SpanEvent};
@@ -216,7 +217,7 @@ fn draw_top_header(s: &AppState, p: Pal, traces_count: usize) -> El {
         .gap(10.0)
         .items_center()
         .fill(p.card)
-        .child(text("OTel Viewer").font(f_title()).color(p.text))
+        .child(text("Local OTel Viewer").font(f_title()).color(p.text))
         .child(text(port_txt).font(f_small()).color(p.muted).ml(4.0))
         .child(text(info).font(f_small()).color(p.muted));
 
@@ -232,6 +233,26 @@ fn draw_top_header(s: &AppState, p: Pal, traces_count: usize) -> El {
     bar = bar
         .child(spacer())
         .child(btn("live-btn", live_txt, p, s.live).on_press(|s: &mut AppState| s.toggle_live()))
+        .child(
+            btn("load-trace-btn", "Load trace", p, false).on_press(|_s: &mut AppState, tx: &mut Tx| {
+                let options = FileDialogOptions {
+                    title: "Load trace JSON".to_string(),
+                    ..FileDialogOptions::default()
+                }
+                .filter("OTel trace JSON", &["json"]);
+                tx.open_file(options, |s: &mut AppState, result, tx: &mut Tx| match result {
+                    Ok(Some(path)) => {
+                        let _ = s.load_trace_from_path(&path);
+                        tx.instant();
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        s.set_file_notice(format!("Open dialog unavailable: {e}"), true);
+                        tx.instant();
+                    }
+                });
+            }),
+        )
         .child(
             btn("settings-btn", "Settings", p, s.settings_open)
                 .on_press(|s: &mut AppState| s.toggle_settings()),
@@ -2275,6 +2296,52 @@ fn draw_trace_detail(s: &AppState, p: Pal, cx: &Cx<AppState>) -> El {
             );
     }
 
+    toolbar = toolbar
+        .child(
+            btn("save-trace-btn", "Save JSON", p, false).on_press(|s: &mut AppState, tx: &mut Tx| {
+                let name = format!("{}.json", s.current_trace_file_stem());
+                let options = FileDialogOptions {
+                    title: "Save trace JSON".to_string(),
+                    file_name: Some(name),
+                    ..FileDialogOptions::default()
+                }
+                .filter("OTel trace JSON", &["json"]);
+                tx.save_file(options, |s: &mut AppState, result, tx: &mut Tx| match result {
+                    Ok(Some(path)) => {
+                        let _ = s.save_current_trace_to_path(&path);
+                        tx.instant();
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        s.set_file_notice(format!("Save dialog unavailable: {e}"), true);
+                        tx.instant();
+                    }
+                });
+            }),
+        )
+        .child(
+            btn("share-trace-btn", "Save HTML", p, false).on_press(|s: &mut AppState, tx: &mut Tx| {
+                let name = format!("{}.html", s.current_trace_file_stem());
+                let options = FileDialogOptions {
+                    title: "Share trace as HTML".to_string(),
+                    file_name: Some(name),
+                    ..FileDialogOptions::default()
+                }
+                .filter("HTML page", &["html"]);
+                tx.save_file(options, |s: &mut AppState, result, tx: &mut Tx| match result {
+                    Ok(Some(path)) => {
+                        let _ = s.share_current_trace_to_path(&path);
+                        tx.instant();
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        s.set_file_notice(format!("Share dialog unavailable: {e}"), true);
+                        tx.instant();
+                    }
+                });
+            }),
+        );
+
     let meta = row()
         .w_full()
         .h(26.0)
@@ -2602,6 +2669,36 @@ fn draw_settings_panel(s: &AppState, p: Pal) -> El {
     )
 }
 
+fn draw_file_notice(s: &AppState, p: Pal) -> El {
+    let Some(msg) = &s.file_notice else {
+        return col();
+    };
+    let is_err = s.file_notice_error;
+    row()
+        .key("file-notice")
+        .w_full()
+        .min_h(34.0)
+        .px(16.0)
+        .py(5.0)
+        .gap(10.0)
+        .items_center()
+        .fill(if is_err { p.err_bg } else { p.card })
+        .border_sides([0.0, 0.0, 1.0, 0.0], if is_err { p.err } else { p.border })
+        .child(
+            text(msg.clone())
+                .font(f_small())
+                .color(if is_err { p.err } else { p.text })
+                .wrap()
+                .max_lines(2)
+                .grow(1.0)
+                .shrink(),
+        )
+        .child(
+            btn("file-notice-dismiss", "Dismiss", p, false)
+                .on_press(|s: &mut AppState| s.clear_file_notice()),
+        )
+}
+
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let p = palette_for(s.light_mode);
     let traces_count = {
@@ -2618,6 +2715,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .h_full()
         .fill(p.bg)
         .child(draw_top_header(s, p, traces_count));
+
+    if s.file_notice.is_some() {
+        root = root.child(draw_file_notice(s, p));
+    }
 
     match s.screen {
         AppScreen::List => {

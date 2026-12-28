@@ -20,8 +20,10 @@ use prost::Message;
 use rune::{App, AppSpec, ColorScheme, Env, Key, KeyEvent, MagnifyEvent, Mods, Runtime};
 use tokio::task::JoinSet;
 
+use crate::export::{build_share_html, decode_trace_json, encode_trace_json};
 use crate::model::{
-    Attr, SharedStore, Span, Store, encode_spans_json, find_service_name, new_shared_store,
+    Attr, SharedStore, Span, SpanEvent, Store, encode_spans_json, find_service_name,
+    new_shared_store,
 };
 use crate::otlp::{
     grpc_decode_batch, gunzip_limited, gzip_compress, ingest_otlp_bytes, parse_otlp_json,
@@ -1499,4 +1501,153 @@ fn service_maps_zoom_with_trackpad_pinch() {
     // Reset from the zoom controls restores the auto-fit scale.
     click_key(&mut rt, "trace-z-reset");
     assert!(rt.state.map_zoom > 0.0);
+}
+
+fn temp_test_file(stem: &str, ext: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "otel-viewer-{stem}-{}-{nanos}.{ext}",
+        std::process::id()
+    ))
+}
+
+#[test]
+fn trace_json_save_roundtrip_and_share_html_asset_escape() {
+    let mut spans = make_test_spans();
+    spans[0].attributes.push(Attr {
+        key: "html.payload".into(),
+        value: "</script><script>alert(1)</script>".into(),
+    });
+    let event_time = spans[0].start_unix_nano + 5_000;
+    spans[0].events.push(SpanEvent {
+        name: "checkout.event".into(),
+        time_unix_nano: event_time,
+        attributes: vec![Attr { key: "attempt".into(), value: "1".into() }],
+    });
+    let arcs: Vec<Arc<Span>> = spans.into_iter().map(Arc::new).collect();
+    let tid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let trace_spans: Vec<Arc<Span>> = arcs.iter().filter(|s| s.trace_id == tid).cloned().collect();
+    assert_eq!(trace_spans.len(), 6);
+
+    let json = encode_trace_json(&trace_spans);
+    let txt = String::from_utf8(json.clone()).unwrap();
+    assert!(txt.trim_start().starts_with('['));
+    let decoded = decode_trace_json(&json).expect("decode saved trace");
+    assert_eq!(decoded.len(), 6);
+    let root = decoded.iter().find(|s| s.span_id == "root000000000001").unwrap();
+    assert_eq!(root.name, "GET /checkout");
+    assert_eq!(root.parent_span_id, "");
+    assert_eq!(root.service_name, "frontend");
+    assert_eq!(root.status_code, 2);
+    assert_eq!(root.duration_ns, 100_000_000);
+    assert!(root.attributes.iter().any(|a| a.key == "html.payload" && a.value == "</script><script>alert(1)</script>"));
+    assert!(root.resource_attrs.iter().any(|a| a.key == "service.name" && a.value == "frontend"));
+    assert_eq!(root.events.len(), 1);
+    assert_eq!(root.events[0].name, "checkout.event");
+    assert_eq!(root.events[0].attributes[0].key, "attempt");
+    let child = decoded.iter().find(|s| s.span_id == "child0000000002").unwrap();
+    assert_eq!(child.parent_span_id, "root000000000001");
+    assert_eq!(child.service_name, "api");
+
+    // Wrapped `{ "spans": [...] }` files also decode.
+    let wrapped = format!("{{\"spans\":{}}}", txt);
+    assert_eq!(decode_trace_json(wrapped.as_bytes()).unwrap().len(), 6);
+    assert!(decode_trace_json(b"not json").is_err());
+    assert!(decode_trace_json(b"[]").is_err());
+    assert!(decode_trace_json(b"[{\"traceId\":\"\"}]").is_err());
+
+    let html = build_share_html(&trace_spans, tid);
+    assert!(html.starts_with("<!doctype html>"));
+    assert!(html.contains("trace-data"));
+    assert!(html.contains("Service map"));
+    assert!(html.contains("Waterfall"));
+    assert!(html.contains(tid));
+    assert!(html.contains("GET /checkout"));
+    assert!(html.contains("<\\/script><script>alert(1)"), "closing script tag in data must be escaped");
+    assert!(!html.contains("</script><script>alert(1)"), "raw closing script tag must not appear in embedded data");
+    assert!(!html.contains("__TRACE_JSON__"));
+    assert!(html.contains("JSON.parse(document.getElementById(\"trace-data\").textContent)"));
+}
+
+#[test]
+fn state_saves_loads_and_shares_trace_files_without_duplicates() {
+    let mut s = test_app_state(make_test_spans());
+    let tid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    s.open_trace(tid);
+    assert!(s.current_trace_file_stem().contains(tid.chars().take(12).collect::<String>().as_str()));
+
+    let json_path = temp_test_file("trace", "json");
+    let msg = s.save_current_trace_to_path(&json_path).expect("save trace json");
+    assert!(msg.contains("6 spans"));
+    assert!(s.file_notice.as_deref().unwrap().contains("Saved trace"));
+    assert!(!s.file_notice_error);
+    let saved = std::fs::read_to_string(&json_path).unwrap();
+    assert!(saved.contains("\"traceId\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""));
+
+    let html_path = temp_test_file("share", "html");
+    let msg = s.share_current_trace_to_path(&html_path).expect("share html");
+    assert!(msg.contains("6 spans"));
+    let html = std::fs::read_to_string(&html_path).unwrap();
+    assert!(html.contains("<!doctype html>"));
+    assert!(html.contains("Waterfall"));
+    assert!(html.contains(tid));
+
+    // Loading into a fresh store restores the trace and opens it.
+    let mut loaded = test_app_state(Vec::new());
+    assert!(loaded.spans.is_empty());
+    let msg = loaded.load_trace_from_path(&json_path).expect("load trace json");
+    assert!(msg.contains("6 spans"));
+    assert_eq!(loaded.screen, AppScreen::Trace);
+    assert_eq!(loaded.trace_id, tid);
+    assert_eq!(loaded.spans.len(), 6);
+    assert_eq!(loaded.selected_span, "root000000000001");
+    assert!(loaded.file_notice.as_deref().unwrap().contains("Loaded 6 spans"));
+    assert!(!loaded.file_notice_error);
+
+    // Loading the same file again replaces the trace instead of duplicating its spans.
+    loaded.load_trace_from_path(&json_path).expect("reload trace json");
+    assert_eq!(loaded.spans.len(), 6);
+    assert_eq!(summarize_traces(&loaded.spans, tid).len(), 1);
+
+    // Loading into a store that already has another trace keeps the other trace.
+    let mut with_other = test_app_state(make_test_spans());
+    let before = with_other.spans.len(); // 8 spans (trace A + trace B)
+    with_other.load_trace_from_path(&json_path).unwrap();
+    assert_eq!(with_other.spans.len(), before);
+
+    // Bad file reports an error notice and does not change the store.
+    let bad_path = temp_test_file("bad", "json");
+    std::fs::write(&bad_path, b"not json").unwrap();
+    let before_len = loaded.spans.len();
+    assert!(loaded.load_trace_from_path(&bad_path).is_err());
+    assert_eq!(loaded.spans.len(), before_len);
+    assert!(loaded.file_notice_error);
+    assert!(loaded.file_notice.as_deref().unwrap().contains("Load failed"));
+
+    let _ = std::fs::remove_file(&json_path);
+    let _ = std::fs::remove_file(&html_path);
+    let _ = std::fs::remove_file(&bad_path);
+}
+
+#[test]
+fn ui_file_action_buttons_and_notice_banner() {
+    let mut rt = make_ui_rt(make_test_spans());
+    rt.frame(0.0);
+    assert!(rt.find("load-trace-btn").is_some());
+    assert!(rt.find("file-notice").is_none());
+
+    click_key(&mut rt, "trace-card-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    assert_eq!(rt.state.screen, AppScreen::Trace);
+    assert!(rt.find("save-trace-btn").is_some());
+    assert!(rt.find("share-trace-btn").is_some());
+
+    rt.state.set_file_notice("Saved trace (6 spans) to /tmp/demo.json", false);
+    rt.frame(0.016);
+    assert!(rt.find("file-notice").is_some());
+    click_key(&mut rt, "file-notice-dismiss");
+    assert!(rt.state.file_notice.is_none());
+    assert!(rt.find("file-notice").is_none());
 }

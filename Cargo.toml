@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.99"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "5cd6a1aea5cf4aabc5ffedd46853a6fdda01ea62" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "5cd6a1aea5cf4aabc5ffedd46853a6fdda01ea62", features = ["native-file-dialog"] }
 prost = "0.14"
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["trace", "gen-tonic-messages"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }

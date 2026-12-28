@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rune::{ColorScheme, TextEdit, Tx};
@@ -83,6 +84,8 @@ pub struct AppState {
     pub http_server: Option<IngestServer>,
     pub settings_open: bool,
     pub settings_error: Option<String>,
+    pub file_notice: Option<String>,
+    pub file_notice_error: bool,
     pub collapse_version: u64,
     pub summary_cache: RefCell<Option<(u64, String, SortMode, Arc<Vec<TraceSummary>>)>>,
     pub rows_cache: RefCell<Option<(String, u64, u64, Arc<Vec<RowItem>>)>>,
@@ -146,6 +149,8 @@ impl AppState {
             http_server: None,
             settings_open: false,
             settings_error: None,
+            file_notice: None,
+            file_notice_error: false,
             collapse_version: 0,
             summary_cache: RefCell::new(None),
             rows_cache: RefCell::new(None),
@@ -270,6 +275,145 @@ impl AppState {
         }
         self.ingest_error = None;
         self.settings_error = None;
+    }
+
+    pub fn set_file_notice(&mut self, msg: impl Into<String>, error: bool) {
+        self.file_notice = Some(msg.into());
+        self.file_notice_error = error;
+    }
+
+    pub fn clear_file_notice(&mut self) {
+        self.file_notice = None;
+        self.file_notice_error = false;
+    }
+
+    pub fn current_trace_file_stem(&self) -> String {
+        let spans = trace_spans_of(&self.spans, &self.trace_id);
+        let root = if self.trace_id.is_empty() {
+            None
+        } else {
+            default_root_span(&spans)
+        };
+        let root_name = root
+            .and_then(|rid| spans.iter().find(|sp| sp.span_id == rid).map(|sp| sp.name.clone()))
+            .unwrap_or_default();
+        let mut slug = String::new();
+        let mut last_dash = false;
+        for ch in root_name.chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                last_dash = false;
+            } else if !last_dash && !slug.is_empty() {
+                slug.push('-');
+                last_dash = true;
+            }
+            if slug.len() >= 36 {
+                break;
+            }
+        }
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+        if slug.is_empty() {
+            slug.push_str("trace");
+        }
+        let short_tid: String = self.trace_id.chars().take(12).collect();
+        if short_tid.is_empty() {
+            slug
+        } else {
+            format!("{slug}-{short_tid}")
+        }
+    }
+
+    pub fn save_current_trace_to_path(&mut self, path: &Path) -> Result<String, String> {
+        let spans = trace_spans_of(&self.spans, &self.trace_id);
+        if spans.is_empty() {
+            let msg = "No trace selected to save".to_string();
+            self.set_file_notice(msg.clone(), true);
+            return Err(msg);
+        }
+        let bytes = crate::export::encode_trace_json(&spans);
+        if let Err(e) = std::fs::write(path, &bytes) {
+            let msg = format!("Save failed: {}: {e}", path.display());
+            self.set_file_notice(msg.clone(), true);
+            return Err(msg);
+        }
+        let msg = format!("Saved trace ({} spans) to {}", spans.len(), path.display());
+        self.set_file_notice(msg.clone(), false);
+        Ok(msg)
+    }
+
+    pub fn share_current_trace_to_path(&mut self, path: &Path) -> Result<String, String> {
+        let spans = trace_spans_of(&self.spans, &self.trace_id);
+        if spans.is_empty() {
+            let msg = "No trace selected to share".to_string();
+            self.set_file_notice(msg.clone(), true);
+            return Err(msg);
+        }
+        let html = crate::export::build_share_html(&spans, &self.trace_id);
+        if let Err(e) = std::fs::write(path, html.as_bytes()) {
+            let msg = format!("Share export failed: {}: {e}", path.display());
+            self.set_file_notice(msg.clone(), true);
+            return Err(msg);
+        }
+        let msg = format!(
+            "Shareable HTML page ({} spans) saved to {}",
+            spans.len(),
+            path.display()
+        );
+        self.set_file_notice(msg.clone(), false);
+        Ok(msg)
+    }
+
+    pub fn load_trace_from_path(&mut self, path: &Path) -> Result<String, String> {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = format!("Load failed: {}: {e}", path.display());
+                self.set_file_notice(msg.clone(), true);
+                return Err(msg);
+            }
+        };
+        let spans = match crate::export::decode_trace_json(&bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = format!("Load failed: {e}");
+                self.set_file_notice(msg.clone(), true);
+                return Err(msg);
+            }
+        };
+        let mut ids: HashSet<String> = HashSet::new();
+        for sp in &spans {
+            ids.insert(sp.trace_id.clone());
+        }
+        let single_tid = if ids.len() == 1 {
+            ids.iter().next().cloned()
+        } else {
+            None
+        };
+        let span_count = spans.len();
+        let trace_count = ids.len();
+        match self.store.lock() {
+            Ok(mut st) => st.add_replacing_traces(&ids, spans),
+            Err(e) => e.into_inner().add_replacing_traces(&ids, spans),
+        }
+        self.refresh_from_store();
+        if let Some(tid) = single_tid {
+            self.open_trace(&tid);
+        } else {
+            self.back();
+        }
+        let msg = format!(
+            "Loaded {span_count} span{} ({} trace{}) from {}",
+            if span_count == 1 { "" } else { "s" },
+            trace_count,
+            if trace_count == 1 { "" } else { "s" },
+            path.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string())
+        );
+        self.set_file_notice(msg.clone(), false);
+        Ok(msg)
     }
 
     pub fn toggle_settings(&mut self) {
