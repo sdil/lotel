@@ -30,27 +30,23 @@ fn main() {
     #[cfg(target_os = "macos")]
     rune::prewarm_gpu();
 
-    let port: u16 = std::env::var("OTEL_VIEWER_OTLP_PORT")
+    let grpc_port: u16 = std::env::var("OTEL_VIEWER_OTLP_GRPC_PORT")
+        .or_else(|_| std::env::var("OTEL_VIEWER_OTLP_PORT"))
         .ok()
         .and_then(|v| v.trim().parse::<u16>().ok())
         .unwrap_or(4317);
+    let http_port: u16 = std::env::var("OTEL_VIEWER_OTLP_HTTP_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(4318);
 
     let store = new_shared_store();
     let notifier = WakeNotifier::default();
 
-    let (bound_port, ingest_error, server_handle) =
-        match server::start_ingest_server(port, store.clone(), notifier.clone()) {
-            Ok(srv) => {
-                let p = srv.local_addr.port();
-                (p, None, Some(srv))
-            }
-            Err(e) => (port, Some(format!("{e}")), None),
-        };
-    // Keep the ingest thread alive until the process exits (never Drop early).
-    let _server_guard = server_handle.map(std::mem::forget);
-
-    let mut state = AppState::new(store, notifier, bound_port);
-    state.ingest_error = ingest_error;
+    let mut state = AppState::new(store, notifier, grpc_port, http_port);
+    // Start the OTLP/gRPC and OTLP/HTTP ingest servers on separate ports;
+    // failures are shown in the UI and can be retried from the Settings panel.
+    let _ = state.start_servers();
 
     let spec = AppSpec {
         min_size: Some((1080.0, 700.0)),

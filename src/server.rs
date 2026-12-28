@@ -165,8 +165,15 @@ fn header_str<'a>(req: &'a Request<Incoming>, name: &str) -> &'a str {
         .unwrap_or("")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IngestProtocol {
+    Grpc,
+    Http,
+}
+
 pub async fn handle_request(
     req: Request<Incoming>,
+    protocol: IngestProtocol,
     store: SharedStore,
     notifier: WakeNotifier,
 ) -> Result<Response<RespBody>, Infallible> {
@@ -177,6 +184,25 @@ pub async fn handle_request(
     let grpc_encoding = header_str(&req, "grpc-encoding").to_string();
     let is_grpc = content_type.to_ascii_lowercase().contains("grpc")
         || path.starts_with("/opentelemetry.proto.");
+
+    // Each listener serves only its own protocol on its own port.
+    if protocol == IngestProtocol::Grpc && !is_grpc {
+        if method == Method::GET && path == "/healthz" {
+            return Ok(http_reply(200, "text/plain; charset=utf-8", b"ok".to_vec()));
+        }
+        return Ok(http_reply(
+            404,
+            "text/plain; charset=utf-8",
+            b"not found on gRPC ingest port (use gRPC Export or the HTTP ingest port)\n".to_vec(),
+        ));
+    }
+    if protocol == IngestProtocol::Http && is_grpc {
+        return Ok(http_reply(
+            404,
+            "text/plain; charset=utf-8",
+            b"not found on HTTP ingest port (use POST /v1/traces or the gRPC ingest port)\n".to_vec(),
+        ));
+    }
 
     if method == Method::OPTIONS && !is_grpc {
         return Ok(Response::builder()
@@ -262,6 +288,7 @@ pub async fn handle_request(
 
 pub async fn run_listener(
     listener: TcpListener,
+    protocol: IngestProtocol,
     store: SharedStore,
     notifier: WakeNotifier,
     mut shutdown: watch::Receiver<bool>,
@@ -283,7 +310,7 @@ pub async fn run_listener(
                 tokio::spawn(async move {
                     let builder = AutoBuilder::new(TokioExecutor::new());
                     let io = TokioIo::new(stream);
-                    let service = service_fn(move |req| handle_request(req, Arc::clone(&store), notifier.clone()));
+                    let service = service_fn(move |req| handle_request(req, protocol, Arc::clone(&store), notifier.clone()));
                     let _ = builder.serve_connection_with_upgrades(io, service).await;
                 });
             }
@@ -319,14 +346,11 @@ impl Drop for IngestServer {
     }
 }
 
-/// Binds synchronously (so port availability is known before returning) on `0.0.0.0:port`
-/// and runs the tokio multi-thread HTTP/1.1 + HTTP/2 server on its own background thread.
-pub fn start_ingest_server(port: u16, store: SharedStore, notifier: WakeNotifier) -> std::io::Result<IngestServer> {
-    start_ingest_server_on(&format!("0.0.0.0:{port}"), store, notifier)
-}
-
+/// Binds synchronously (so port availability is known before returning) and
+/// runs the tokio multi-thread HTTP/1.1 + HTTP/2 server on its own background thread.
 pub fn start_ingest_server_on(
     bind_addr: &str,
+    protocol: IngestProtocol,
     store: SharedStore,
     notifier: WakeNotifier,
 ) -> std::io::Result<IngestServer> {
@@ -357,7 +381,7 @@ pub fn start_ingest_server_on(
                         return;
                     }
                 };
-                run_listener(listener, store, notifier, stop_rx).await;
+                run_listener(listener, protocol, store, notifier, stop_rx).await;
             });
         })?;
     Ok(IngestServer {

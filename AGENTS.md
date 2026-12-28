@@ -10,4 +10,4 @@ Debug builds of `otel-viewer` include Rune's headless CLI for visual & interacti
 - `./target/debug/otel-viewer --script steps.json` (steps: `tap`, `click`, `drag`, `type`, `key`, `wait`; `"type"` needs prior focus via `tap` or `focus_key`)
 
 Build a macOS bundle with `./build_app.sh` (or `./build_app.sh --release`), then `open OTelViewer.app`.
-OTLP ingest listens on `0.0.0.0:4317` (override with `OTEL_VIEWER_OTLP_PORT`).
+OTLP ingest listens on separate ports: gRPC on `0.0.0.0:4317` (`OTEL_VIEWER_OTLP_PORT` / `OTEL_VIEWER_OTLP_GRPC_PORT`) and HTTP on `0.0.0.0:4318` (`OTEL_VIEWER_OTLP_HTTP_PORT`).

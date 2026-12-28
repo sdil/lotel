@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use rune::tok::type_;
 use rune::{
-    Align, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, ScrollSpec, Shape, Side, TextStyle, Tx,
-    WheelEvent, canvas, col, el, row, spacer, text, text_input,
+    Align, Color, Cursor, Cx, Drag, El, Key, KeyEvent, MagnifyEvent, Phase, ScrollSpec, Shape, Side,
+    TextStyle, Tx, WheelEvent, canvas, col, el, row, spacer, text, text_input,
 };
 
 use crate::model::{Attr, Span, SpanEvent};
@@ -163,12 +163,46 @@ fn btn(key: impl Into<String>, label: &str, p: Pal, active: bool) -> El {
         .child(text(label_s).font(font).color(fg).truncate())
 }
 
+fn action_btn(key: &str, label: &str, p: Pal, enabled: bool, active: bool) -> El {
+    let (bg, fg, bcol) = if !enabled {
+        (p.card, p.dim, p.border)
+    } else if active {
+        (p.sel_card_bg, p.accent, p.accent)
+    } else {
+        (p.card, p.text, p.border)
+    };
+    el()
+        .key(key.to_string())
+        .role("button")
+        .label(label)
+        .disabled(!enabled)
+        .h(32.0)
+        .px(11.0)
+        .items_center()
+        .justify_center()
+        .radius(6.0)
+        .fill(bg)
+        .border(1.0, bcol)
+        .hover_fill(if enabled { p.hover } else { bg })
+        .cursor(if enabled { Cursor::Pointer } else { Cursor::Default })
+        .focusable(enabled)
+        .child(
+            text(label.to_string())
+                .font(if active && enabled { f_small_bold() } else { f_body() })
+                .color(fg)
+                .truncate(),
+        )
+}
+
 // ---------------- Top navbar & filter bar ----------------
 
 fn draw_top_header(s: &AppState, p: Pal, traces_count: usize) -> El {
     let live_txt = if s.live { "Live: ON" } else { "Live: OFF" };
-    let theme_txt = if s.light_mode { "Dark mode" } else { "Light mode" };
-    let port_txt = format!("OTLP :{}", s.ingest_port);
+    let port_txt = if s.server_running() {
+        format!("gRPC :{} · HTTP :{}", s.grpc_port, s.http_port)
+    } else {
+        "OTLP stopped".to_string()
+    };
     let info = format!("{} across {} traces", plural_spans(s.spans.len()), traces_count);
 
     let mut bar = row()
@@ -188,7 +222,7 @@ fn draw_top_header(s: &AppState, p: Pal, traces_count: usize) -> El {
 
     if s.ingest_error.is_some() {
         bar = bar.child(
-            text("Ingest offline (port busy)")
+            text("Ingest offline")
                 .font(f_small_bold())
                 .color(p.err)
                 .ml(6.0),
@@ -199,8 +233,8 @@ fn draw_top_header(s: &AppState, p: Pal, traces_count: usize) -> El {
         .child(spacer())
         .child(btn("live-btn", live_txt, p, s.live).on_press(|s: &mut AppState| s.toggle_live()))
         .child(
-            btn("theme-btn", theme_txt, p, false)
-                .on_press(|s: &mut AppState, tx: &mut Tx| s.toggle_theme(tx)),
+            btn("settings-btn", "Settings", p, s.settings_open)
+                .on_press(|s: &mut AppState| s.toggle_settings()),
         )
         .child(btn("clear-btn", "Clear", p, false).on_press(|s: &mut AppState| s.clear()));
 
@@ -471,29 +505,50 @@ fn draw_trace_list(s: &AppState, p: Pal) -> El {
             .gap(10.0)
             .padding(20.0);
         if s.spans.is_empty() {
-            empty = empty
-                .child(
-                    text("No traces yet")
-                        .font(TextStyle::new(16.0, 600.0))
-                        .color(p.text),
-                )
-                .child(
-                    text(format!(
-                        "Listening for OTLP/gRPC and OTLP/HTTP traces on port {}",
-                        s.ingest_port
-                    ))
-                    .font(f_small())
-                    .color(p.muted),
-                )
-                .child(
-                    text(format!(
-                        "OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:{}",
-                        s.ingest_port
-                    ))
-                    .font(f_mono())
-                    .color(p.dim)
-                    .mt(6.0),
-                );
+            empty = empty.child(
+                text("No traces yet")
+                    .font(TextStyle::new(16.0, 600.0))
+                    .color(p.text),
+            );
+            if s.server_running() {
+                empty = empty
+                    .child(
+                        text(format!(
+                            "Listening for OTLP/gRPC on :{} and OTLP/HTTP on :{}",
+                            s.grpc_port, s.http_port
+                        ))
+                        .font(f_small())
+                        .color(p.muted),
+                    )
+                    .child(
+                        text(format!("OTEL_EXPORTER_OTLP_ENDPOINT={}", s.grpc_endpoint()))
+                            .font(f_mono())
+                            .color(p.dim)
+                            .mt(6.0),
+                    )
+                    .child(
+                        text(format!("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT={}/v1/traces", s.http_endpoint()))
+                            .font(f_mono())
+                            .color(p.dim),
+                    );
+            } else {
+                empty = empty
+                    .child(
+                        text("Ingest servers are stopped — open Settings to start them")
+                            .font(f_small())
+                            .color(p.muted),
+                    )
+                    .child(
+                        text(format!(
+                            "gRPC: {} · HTTP: {}",
+                            s.grpc_endpoint(),
+                            s.http_endpoint()
+                        ))
+                        .font(f_mono())
+                        .color(p.dim)
+                        .mt(6.0),
+                    );
+            }
         } else {
             empty = empty.child(
                 text("No traces match the current filter")
@@ -1573,6 +1628,15 @@ fn map_wheel(s: &mut AppState, ev: WheelEvent, tx: &mut Tx) -> bool {
     true
 }
 
+fn map_magnify(s: &mut AppState, ev: MagnifyEvent, tx: &mut Tx) -> bool {
+    // Ctrl + wheel is already handled by `map_wheel`; use this for trackpad pinch.
+    if !ev.wheel && ev.delta != 0.0 {
+        s.zoom_by((1.0 + ev.delta).clamp(0.2, 5.0));
+        tx.instant();
+    }
+    true
+}
+
 fn edges_canvas(
     layout: &MapLayout,
     zoom: f32,
@@ -1884,7 +1948,8 @@ fn draw_map_body(
             }
         })
         .on_drag(map_pan_drag)
-        .on_wheel(map_wheel);
+        .on_wheel(map_wheel)
+        .on_magnify(map_magnify);
 
     viewport = viewport.child(edges_canvas(
         &layout,
@@ -2223,6 +2288,229 @@ fn draw_global_map_view(s: &AppState, p: Pal) -> El {
         )
 }
 
+fn settings_status_row(
+    key: &str,
+    label: &str,
+    running: bool,
+    endpoint: String,
+    p: Pal,
+) -> El {
+    let dot_col = if running { p.ok } else { p.muted };
+    row()
+        .key(key.to_string())
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(el().size(8.0, 8.0).radius(4.0).fill(dot_col))
+        .child(
+            text(format!(
+                "{label} ingest: {}",
+                if running { "Running" } else { "Stopped" }
+            ))
+            .font(f_bold())
+            .color(p.text),
+        )
+        .child(spacer())
+        .child(text(endpoint).font(f_mono()).color(p.muted).truncate())
+}
+
+fn draw_settings_panel(s: &AppState, p: Pal) -> El {
+    let grpc_running = s.grpc_running();
+    let http_running = s.http_running();
+    let running = s.server_running();
+    let theme_label = if s.light_mode {
+        "\u{1F319} Dark mode"
+    } else {
+        "\u{2600}\u{FE0F} Light mode"
+    };
+    let theme_now = if s.light_mode {
+        "Currently using light mode"
+    } else {
+        "Currently using dark mode"
+    };
+
+    let field_style = |base: El, key: &str, label: &str| {
+        base.key(key.to_string())
+            .label(label.to_string())
+            .single_line()
+            .placeholder("http://0.0.0.0", p.dim)
+            .color(p.text)
+            .caret(p.text, p.accent.alpha(0.25))
+            .h(36.0)
+            .px(10.0)
+            .align_y(Align::Center)
+            .radius(6.0)
+            .fill(p.card)
+            .border(1.0, p.border)
+            .focus_border(p.accent)
+    };
+
+    let grpc_url = field_style(
+        text_input(&s.grpc_url_edit, f_body()).on_edit(|s: &mut AppState| &mut s.grpc_url_edit),
+        "settings-grpc-url-field",
+        "gRPC ingest URL",
+    )
+    .grow(1.0)
+    .min_w(0.0);
+    let grpc_port = field_style(
+        text_input(&s.grpc_port_edit, f_body()).on_edit(|s: &mut AppState| &mut s.grpc_port_edit),
+        "settings-grpc-port-field",
+        "gRPC ingest port",
+    )
+    .w(92.0);
+    let http_url = field_style(
+        text_input(&s.http_url_edit, f_body()).on_edit(|s: &mut AppState| &mut s.http_url_edit),
+        "settings-http-url-field",
+        "HTTP ingest URL",
+    )
+    .grow(1.0)
+    .min_w(0.0);
+    let http_port = field_style(
+        text_input(&s.http_port_edit, f_body()).on_edit(|s: &mut AppState| &mut s.http_port_edit),
+        "settings-http-port-field",
+        "HTTP ingest port",
+    )
+    .w(92.0);
+
+    let mut panel = col()
+        .key("settings-panel")
+        .role("dialog")
+        .label("Settings")
+        .anchored("settings-btn", Side::Bottom, Align::End, 6.0)
+        .w(480.0)
+        .padding(16.0)
+        .gap(9.0)
+        .radius(10.0)
+        .fill(p.card)
+        .border(1.0, p.border)
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .child(text("Settings").font(f_title()).color(p.text))
+                .child(spacer())
+                .child(
+                    btn("settings-close", "Close", p, false)
+                        .on_press(|s: &mut AppState| s.close_settings()),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(settings_status_row(
+            "settings-grpc-status",
+            "OTLP/gRPC",
+            grpc_running,
+            s.grpc_endpoint(),
+            p,
+        ))
+        .child(settings_status_row(
+            "settings-http-status",
+            "OTLP/HTTP",
+            http_running,
+            s.http_endpoint(),
+            p,
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .child(
+                    col()
+                        .gap(2.0)
+                        .grow(1.0)
+                        .shrink()
+                        .child(text("Appearance").font(f_small_bold()).color(p.muted))
+                        .child(text(theme_now).font(f_small()).color(p.dim)),
+                )
+                .child(
+                    btn("settings-theme-btn", theme_label, p, false)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| s.toggle_theme(tx)),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(text("OTLP/gRPC ingest").font(f_small_bold()).color(p.muted))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(grpc_url)
+                        .child(grpc_port),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(text("OTLP/HTTP ingest").font(f_small_bold()).color(p.muted))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(http_url)
+                        .child(http_port),
+                ),
+        )
+        .child(
+            text("Host/URL and port to bind for each protocol (must be different ports). A port in a URL overrides its Port field; 0.0.0.0 accepts remote/Docker connections.")
+                .font(f_small())
+                .color(p.dim)
+                .wrap()
+                .w_full(),
+        );
+
+    if let Some(err) = &s.settings_error {
+        panel = panel.child(
+            el()
+                .key("settings-error")
+                .w_full()
+                .padding(8.0)
+                .radius(6.0)
+                .fill(p.err_bg)
+                .child(
+                    text(err.clone())
+                        .font(f_small())
+                        .color(p.err)
+                        .wrap()
+                        .w_full(),
+                ),
+        );
+    }
+
+    panel.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(
+                action_btn("settings-start-btn", "Start servers", p, !running, false)
+                    .on_press(|s: &mut AppState| {
+                        let _ = s.start_servers();
+                    }),
+            )
+            .child(
+                action_btn("settings-stop-btn", "Stop servers", p, running, true)
+                    .on_press(|s: &mut AppState| s.stop_servers()),
+            )
+            .child(spacer())
+            .child(
+                text(if running {
+                    "Stop to change URL/port"
+                } else {
+                    "Start to apply"
+                })
+                .font(f_small())
+                .color(p.dim),
+            ),
+    )
+}
+
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let p = palette_for(s.light_mode);
     let traces_count = {
@@ -2281,13 +2569,32 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             )
             .child(draw_sort_menu(s, p));
     }
+
+    if s.settings_open {
+        root = root
+            .child(
+                el()
+                    .key("settings-backdrop")
+                    .role("none")
+                    .w_full()
+                    .h_full()
+                    .anchored_backdrop("settings-btn")
+                    .press_on_down()
+                    .on_press(|s: &mut AppState| s.close_settings()),
+            )
+            .child(draw_settings_panel(s, p));
+    }
     root
 }
 
 pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Escape => {
-            if s.sort_open {
+            if s.settings_open {
+                s.close_settings();
+                tx.instant();
+                true
+            } else if s.sort_open {
                 s.close_sort_menu();
                 tx.instant();
                 true

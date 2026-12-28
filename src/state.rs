@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use rune::{ColorScheme, TextEdit, Tx};
 
 use crate::model::{SharedStore, Span};
+use crate::server::{IngestProtocol, IngestServer, start_ingest_server_on};
 use crate::trace::{
     AppScreen, MapLayout, RowItem, SortMode, TraceSummary, TraceView, compute_map_layout,
     default_root_span, find_span_index, fit_map_zoom, order_trace_rows, root_service_name,
@@ -71,15 +72,24 @@ pub struct AppState {
     pub list_map_h: f32,
     pub list_map_drag_base_h: f32,
     pub list_map_auto_fit: bool,
-    pub ingest_port: u16,
+    pub grpc_port: u16,
+    pub http_port: u16,
     pub ingest_error: Option<String>,
+    pub grpc_url_edit: TextEdit,
+    pub grpc_port_edit: TextEdit,
+    pub http_url_edit: TextEdit,
+    pub http_port_edit: TextEdit,
+    pub grpc_server: Option<IngestServer>,
+    pub http_server: Option<IngestServer>,
+    pub settings_open: bool,
+    pub settings_error: Option<String>,
     pub collapse_version: u64,
     pub summary_cache: RefCell<Option<(u64, String, SortMode, Arc<Vec<TraceSummary>>)>>,
     pub rows_cache: RefCell<Option<(String, u64, u64, Arc<Vec<RowItem>>)>>,
 }
 
 impl AppState {
-    pub fn new(store: SharedStore, notifier: WakeNotifier, ingest_port: u16) -> Self {
+    pub fn new(store: SharedStore, notifier: WakeNotifier, grpc_port: u16, http_port: u16) -> Self {
         let (spans, rev) = match store.lock() {
             Ok(mut s) => (s.snapshot(), s.revision()),
             Err(e) => {
@@ -125,8 +135,17 @@ impl AppState {
             list_map_h: 300.0,
             list_map_drag_base_h: 300.0,
             list_map_auto_fit: true,
-            ingest_port,
+            grpc_port,
+            http_port,
             ingest_error: None,
+            grpc_url_edit: TextEdit::new("http://0.0.0.0"),
+            grpc_port_edit: TextEdit::new(grpc_port.to_string()),
+            http_url_edit: TextEdit::new("http://0.0.0.0"),
+            http_port_edit: TextEdit::new(http_port.to_string()),
+            grpc_server: None,
+            http_server: None,
+            settings_open: false,
+            settings_error: None,
             collapse_version: 0,
             summary_cache: RefCell::new(None),
             rows_cache: RefCell::new(None),
@@ -151,6 +170,117 @@ impl AppState {
                 self.fit_list_map();
             }
         }
+    }
+
+    pub fn server_running(&self) -> bool {
+        self.grpc_server.is_some() || self.http_server.is_some()
+    }
+
+    pub fn grpc_running(&self) -> bool {
+        self.grpc_server.is_some()
+    }
+
+    pub fn http_running(&self) -> bool {
+        self.http_server.is_some()
+    }
+
+    pub fn grpc_endpoint(&self) -> String {
+        endpoint_for(&self.grpc_url_edit.text, self.grpc_port)
+    }
+
+    pub fn http_endpoint(&self) -> String {
+        endpoint_for(&self.http_url_edit.text, self.http_port)
+    }
+
+    fn set_start_error(&mut self, msg: String) -> Result<(), String> {
+        self.ingest_error = Some(msg.clone());
+        self.settings_error = Some(msg.clone());
+        Err(msg)
+    }
+
+    pub fn start_servers(&mut self) -> Result<(), String> {
+        if self.server_running() {
+            let msg = "Ingest servers are already running".to_string();
+            self.settings_error = Some(msg.clone());
+            return Err(msg);
+        }
+        let parsed = (|| -> Result<((String, u16), (String, u16)), String> {
+            let grpc = parse_bind_fields(&self.grpc_url_edit.text, &self.grpc_port_edit.text)
+                .map_err(|e| format!("gRPC ingest: {e}"))?;
+            let http = parse_bind_fields(&self.http_url_edit.text, &self.http_port_edit.text)
+                .map_err(|e| format!("HTTP ingest: {e}"))?;
+            if grpc.1 == http.1 {
+                return Err(format!(
+                    "gRPC and HTTP ingest must use separate ports (both are {})",
+                    grpc.1
+                ));
+            }
+            Ok((grpc, http))
+        })();
+        let ((grpc_host, grpc_port), (http_host, http_port)) = match parsed {
+            Ok(v) => v,
+            Err(e) => return self.set_start_error(e),
+        };
+        let grpc_bind = format_bind_addr(&grpc_host, grpc_port);
+        let http_bind = format_bind_addr(&http_host, http_port);
+        let grpc_srv = match start_ingest_server_on(
+            &grpc_bind,
+            IngestProtocol::Grpc,
+            self.store.clone(),
+            self.notifier.clone(),
+        ) {
+            Ok(srv) => srv,
+            Err(e) => {
+                return self.set_start_error(format!(
+                    "Failed to start gRPC ingest on {grpc_bind}: {e}"
+                ));
+            }
+        };
+        let http_srv = match start_ingest_server_on(
+            &http_bind,
+            IngestProtocol::Http,
+            self.store.clone(),
+            self.notifier.clone(),
+        ) {
+            Ok(srv) => srv,
+            Err(e) => {
+                drop(grpc_srv);
+                return self.set_start_error(format!(
+                    "Failed to start HTTP ingest on {http_bind}: {e}"
+                ));
+            }
+        };
+        self.grpc_port = grpc_srv.local_addr.port();
+        self.http_port = http_srv.local_addr.port();
+        self.grpc_port_edit = TextEdit::new(self.grpc_port.to_string());
+        self.http_port_edit = TextEdit::new(self.http_port.to_string());
+        self.grpc_server = Some(grpc_srv);
+        self.http_server = Some(http_srv);
+        self.ingest_error = None;
+        self.settings_error = None;
+        Ok(())
+    }
+
+    pub fn stop_servers(&mut self) {
+        if let Some(srv) = self.grpc_server.take() {
+            drop(srv);
+        }
+        if let Some(srv) = self.http_server.take() {
+            drop(srv);
+        }
+        self.ingest_error = None;
+        self.settings_error = None;
+    }
+
+    pub fn toggle_settings(&mut self) {
+        self.settings_open = !self.settings_open;
+        if self.settings_open {
+            self.sort_open = false;
+        }
+    }
+
+    pub fn close_settings(&mut self) {
+        self.settings_open = false;
     }
 
     pub fn filtered_summaries(&self) -> Arc<Vec<TraceSummary>> {
@@ -261,6 +391,9 @@ impl AppState {
 
     pub fn toggle_sort_menu(&mut self) {
         self.sort_open = !self.sort_open;
+        if self.sort_open {
+            self.settings_open = false;
+        }
     }
 
     pub fn close_sort_menu(&mut self) {
@@ -275,6 +408,7 @@ impl AppState {
     pub fn back(&mut self) {
         self.screen = AppScreen::List;
         self.sort_open = false;
+        self.settings_open = false;
         self.trace_id.clear();
         self.copied_key.clear();
         self.map_pan_x = 0.0;
@@ -286,6 +420,7 @@ impl AppState {
     pub fn open_global_map(&mut self) {
         self.screen = AppScreen::GlobalMap;
         self.sort_open = false;
+        self.settings_open = false;
         self.map_zoom = fit_map_zoom(&self.spans, 1080.0, 760.0);
         self.map_pan_x = 0.0;
         self.map_pan_y = 0.0;
@@ -294,6 +429,7 @@ impl AppState {
     pub fn open_trace(&mut self, tid: &str) {
         self.screen = AppScreen::Trace;
         self.sort_open = false;
+        self.settings_open = false;
         self.trace_id = tid.to_string();
         let t_spans = trace_spans_of(&self.spans, tid);
         self.selected_span = default_root_span(&t_spans).unwrap_or_default();
@@ -458,18 +594,19 @@ impl AppState {
         }
     }
 
-    pub fn zoom_in(&mut self) {
+    pub fn zoom_by(&mut self, factor: f32) {
         if self.screen == AppScreen::List {
             self.list_map_auto_fit = false;
         }
-        self.map_zoom = (self.map_zoom * 1.25).min(4.0);
+        self.map_zoom = (self.map_zoom * factor).clamp(0.4, 4.0);
+    }
+
+    pub fn zoom_in(&mut self) {
+        self.zoom_by(1.25);
     }
 
     pub fn zoom_out(&mut self) {
-        if self.screen == AppScreen::List {
-            self.list_map_auto_fit = false;
-        }
-        self.map_zoom = (self.map_zoom / 1.25).max(0.4);
+        self.zoom_by(1.0 / 1.25);
     }
 
     pub fn zoom_reset(&mut self) {
@@ -575,4 +712,95 @@ impl AppState {
             self.selected_map_svc = key;
         }
     }
+}
+
+fn ingest_host_from_url(raw: &str) -> String {
+    let raw = raw.trim();
+    let rest = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))
+        .unwrap_or(raw);
+    let authority = rest.split('/').next().unwrap_or("").trim();
+    if let Some(stripped) = authority.strip_prefix('[') {
+        if let Some(end) = stripped.find(']') {
+            return format!("[{}]", &stripped[..end]);
+        }
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => h.to_string(),
+        _ => authority.to_string(),
+    }
+}
+
+fn endpoint_for(url_text: &str, port: u16) -> String {
+    let host = ingest_host_from_url(url_text);
+    let display = if host.is_empty() || host == "0.0.0.0" || host == "::" || host == "[::]" {
+        "localhost".to_string()
+    } else {
+        host
+    };
+    format!("http://{display}:{port}")
+}
+
+fn format_bind_addr(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn parse_bind_fields(url_text: &str, port_text: &str) -> Result<(String, u16), String> {
+    let raw = url_text.trim();
+    if raw.is_empty() {
+        return Err("URL is required".to_string());
+    }
+    let rest = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))
+        .unwrap_or(raw);
+    let authority = rest.split('/').next().unwrap_or("").trim();
+    if authority.is_empty() {
+        return Err("URL has no host".to_string());
+    }
+    let (host, url_port_txt) = if let Some(stripped) = authority.strip_prefix('[') {
+        let Some(end) = stripped.find(']') else {
+            return Err("Invalid IPv6 host".to_string());
+        };
+        let host = format!("[{}]", &stripped[..end]);
+        let after = &stripped[end + 1..];
+        (host, after.strip_prefix(':'))
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
+            (h.to_string(), Some(p))
+        } else {
+            (authority.to_string(), None)
+        }
+    } else {
+        (authority.to_string(), None)
+    };
+    if host.is_empty() {
+        return Err("URL has no host".to_string());
+    }
+    let url_port = match url_port_txt {
+        Some(p) if !p.is_empty() => Some(
+            p.parse::<u16>()
+                .map_err(|_| format!("invalid port in URL: {p}"))?,
+        ),
+        _ => None,
+    };
+    let port_txt = port_text.trim();
+    let port = if let Some(p) = url_port {
+        p
+    } else if port_txt.is_empty() {
+        return Err("port is required".to_string());
+    } else {
+        port_txt
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port: {port_txt}"))?
+    };
+    if port == 0 {
+        return Err("port must be between 1 and 65535".to_string());
+    }
+    Ok((host, port))
 }

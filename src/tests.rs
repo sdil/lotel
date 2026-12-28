@@ -17,7 +17,7 @@ use opentelemetry_proto::tonic::trace::v1::{
     ResourceSpans, ScopeSpans, Span as ProtoSpan, Status, span::Event as ProtoEvent,
 };
 use prost::Message;
-use rune::{App, AppSpec, ColorScheme, Env, Key, KeyEvent, Mods, Runtime};
+use rune::{App, AppSpec, ColorScheme, Env, Key, KeyEvent, MagnifyEvent, Mods, Runtime};
 use tokio::task::JoinSet;
 
 use crate::model::{
@@ -27,7 +27,7 @@ use crate::otlp::{
     grpc_decode_batch, gunzip_limited, gzip_compress, ingest_otlp_bytes, parse_otlp_json,
     parse_otlp_protobuf,
 };
-use crate::server::{IngestServer, start_ingest_server_on};
+use crate::server::{IngestProtocol, IngestServer, start_ingest_server_on};
 use crate::state::{AppState, WakeNotifier};
 use crate::trace::{
     AppScreen, SortMode, TraceView, compute_map_layout, find_map_hit, fit_map_zoom, fit_str,
@@ -412,7 +412,7 @@ fn make_test_spans() -> Vec<Span> {
 fn test_app_state(spans: Vec<Span>) -> AppState {
     let store = new_shared_store();
     store.lock().unwrap().add_all(spans);
-    AppState::new(store, WakeNotifier::default(), 4317)
+    AppState::new(store, WakeNotifier::default(), 4317, 4318)
 }
 
 #[test]
@@ -671,10 +671,11 @@ async fn read_resp(resp: Response<Incoming>) -> (u16, Vec<u8>, Option<String>, h
     (status, bytes, gs, trailers.unwrap_or_default())
 }
 
-fn start_test_server() -> (IngestServer, SharedStore) {
+fn start_test_server(protocol: IngestProtocol) -> (IngestServer, SharedStore) {
     let store = new_shared_store();
     let srv = start_ingest_server_on(
         "127.0.0.1:0",
+        protocol,
         store.clone(),
         WakeNotifier::default(),
     )
@@ -684,7 +685,7 @@ fn start_test_server() -> (IngestServer, SharedStore) {
 
 #[test]
 fn http1_json_protobuf_gzip_chunked_and_helper_endpoints() {
-    let (srv, store) = start_test_server();
+    let (srv, store) = start_test_server(IngestProtocol::Http);
     let port = srv.local_addr.port();
 
     // Health check
@@ -756,7 +757,7 @@ fn http1_json_protobuf_gzip_chunked_and_helper_endpoints() {
 
 #[test]
 fn grpc_http2_ingest_and_24_held_persistent_connections_without_starvation() {
-    let (srv, store) = start_test_server();
+    let (srv, store) = start_test_server(IngestProtocol::Grpc);
     let port = srv.local_addr.port();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -791,20 +792,6 @@ fn grpc_http2_ingest_and_24_held_persistent_connections_without_starvation() {
         assert_eq!(gs.as_deref(), Some("3"));
         assert!(trailers.contains_key("grpc-message"));
 
-        // OTLP/HTTP JSON over HTTP/2 as well.
-        let req = Request::builder()
-            .method("POST")
-            .uri("http://localhost/v1/traces")
-            .version(Version::HTTP_2)
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from_static(TEST_JSON_PAYLOAD.as_bytes())))
-            .unwrap();
-        let mut m = s_main.clone();
-        let resp = m.send_request(req).await.unwrap();
-        assert_eq!(resp.status().as_u16(), 200);
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(&body[..], b"{}");
-
         // Now release all 24 held connections to send gRPC requests concurrently.
         let mut set = JoinSet::new();
         for s in &senders {
@@ -819,11 +806,98 @@ fn grpc_http2_ingest_and_24_held_persistent_connections_without_starvation() {
             assert!(res.unwrap(), "held gRPC connection request failed");
         }
 
-        let expected = 2 /* identity */ + 2 /* gzip */ + 2 /* HTTP/2 JSON */ + 48 /* 24 held */;
+        let expected = 2 /* identity */ + 2 /* gzip */ + 48 /* 24 held */;
         assert_eq!(store.lock().unwrap().len(), expected);
     });
 
     srv.stop();
+}
+
+#[test]
+fn separate_http_and_grpc_ports_ingest_independently_and_reject_cross_protocol() {
+    let store = new_shared_store();
+    let notifier = WakeNotifier::default();
+    let http_srv = start_ingest_server_on(
+        "127.0.0.1:0",
+        IngestProtocol::Http,
+        store.clone(),
+        notifier.clone(),
+    )
+    .expect("start HTTP server");
+    let grpc_srv = start_ingest_server_on(
+        "127.0.0.1:0",
+        IngestProtocol::Grpc,
+        store.clone(),
+        notifier,
+    )
+    .expect("start gRPC server");
+    let http_port = http_srv.local_addr.port();
+    let grpc_port = grpc_srv.local_addr.port();
+    assert_ne!(http_port, grpc_port);
+
+    // OTLP/HTTP JSON on the HTTP port works.
+    let json = TEST_JSON_PAYLOAD.as_bytes();
+    let req = format!(
+        "POST /v1/traces HTTP/1.1\r\nHost: localhost:{http_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        json.len()
+    );
+    let mut raw = req.into_bytes();
+    raw.extend_from_slice(json);
+    assert_eq!(parse_http1(&raw_tcp(http_port, &raw)).0, 200);
+
+    // HTTP POST /v1/traces is not accepted on the gRPC port.
+    let wrong = raw_tcp(grpc_port, &raw);
+    assert_eq!(parse_http1(&wrong).0, 404);
+    assert_eq!(store.lock().unwrap().len(), 2);
+
+    // Health exists on both ports, helper endpoints on HTTP.
+    for p in [http_port, grpc_port] {
+        let h = raw_tcp(p, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert_eq!(parse_http1(&h).0, 200);
+    }
+    let traces = raw_tcp(http_port, b"GET /api/traces HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let (st, _, body) = parse_http1(&traces);
+    assert_eq!(st, 200);
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap().as_array().unwrap().len(), 2);
+
+    // gRPC Export works on the gRPC port and is rejected on the HTTP port;
+    // OTLP/HTTP JSON over HTTP/2 works on the HTTP port.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let pb = sample_proto_request().encode_to_vec();
+        let (g, _tg) = http2_client(grpc_port).await;
+        let (st, body, gs, _) = send_grpc_export(&g, build_grpc_frame(&pb, false), "").await;
+        assert_eq!(st, 200);
+        assert_eq!(body, vec![0, 0, 0, 0, 0]);
+        assert_eq!(gs.as_deref(), Some("0"));
+
+        let (h, _th) = http2_client(http_port).await;
+        let (st, _, gs, _) = send_grpc_export(&h, build_grpc_frame(&pb, false), "").await;
+        assert_eq!(st, 404, "gRPC Export must be rejected on the HTTP port");
+        assert_eq!(gs, None);
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("http://localhost/v1/traces")
+            .version(Version::HTTP_2)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(TEST_JSON_PAYLOAD.as_bytes())))
+            .unwrap();
+        let mut m = h.clone();
+        let resp = m.send_request(req).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"{}");
+    });
+    // 2 from initial HTTP JSON + 2 from gRPC Export + 2 from HTTP/2 JSON.
+    assert_eq!(store.lock().unwrap().len(), 6);
+
+    http_srv.stop();
+    grpc_srv.stop();
 }
 
 // ---------------- Headless Rune UI interaction & layout tests ----------------
@@ -871,10 +945,9 @@ fn ui_navbar_top_margin_cards_open_both_map_and_waterfall_and_interactions() {
     let navbar = rect_of(&rt, "top-navbar");
     assert_eq!(navbar[3], 77.0);
     let live_rect = rect_of(&rt, "live-btn");
-    let theme_rect = rect_of(&rt, "theme-btn");
     assert!(live_rect[1] >= 26.0, "Live button top {} should be >= 26pt", live_rect[1]);
-    assert!(theme_rect[1] >= 26.0);
     assert!(rt.find("gmap-btn").is_none(), "Service map button should be removed from the navbar");
+    assert!(rt.find("theme-btn").is_none(), "Theme toggle should live in Settings, not the navbar");
     assert!(rt.find("clear-btn").is_some());
     assert!(rt.find("main-search-field").is_some());
 
@@ -946,12 +1019,17 @@ fn ui_navbar_top_margin_cards_open_both_map_and_waterfall_and_interactions() {
     let after_hw = rect_of(&rt, "wf-head-name")[2];
     assert!((after_hw - (before_hw - 130.0)).abs() < 3.0, "expected ~{} after drag, got {}", before_hw - 130.0, after_hw);
 
-    // Theme toggle via real button click.
+    // Theme toggle lives in the Settings panel (with sun/moon icon).
     assert!(!rt.state.light_mode);
-    click_key(&mut rt, "theme-btn");
+    click_key(&mut rt, "settings-btn");
+    assert!(rt.find("settings-panel").is_some());
+    assert!(rt.find("settings-theme-btn").is_some());
+    click_key(&mut rt, "settings-theme-btn");
     assert!(rt.state.light_mode);
-    click_key(&mut rt, "theme-btn");
+    click_key(&mut rt, "settings-theme-btn");
     assert!(!rt.state.light_mode);
+    click_key(&mut rt, "settings-close");
+    assert!(!rt.state.settings_open);
 
     // Map / Waterfall / Both switcher.
     click_key(&mut rt, "tv-map");
@@ -1200,4 +1278,156 @@ fn ui_detail_panels_resize_inspector_map_height_and_map_side_panel() {
     double_click_key(&mut rt, "trace-map-side-grip");
     assert!((rt.state.map_side_w - 260.0).abs() < 1.0);
     assert!((rect_of(&rt, "trace-map-map-side")[2] - 260.0).abs() < 1.0);
+}
+
+fn free_local_port() -> u16 {
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    l.local_addr().unwrap().port()
+}
+
+#[test]
+fn ui_settings_panel_configures_url_port_and_starts_stops_server() {
+    let mut rt = make_ui_rt(make_test_spans());
+    rt.frame(0.0);
+    let grpc_port = free_local_port();
+    let mut http_port = free_local_port();
+    while http_port == grpc_port {
+        http_port = free_local_port();
+    }
+
+    // Open settings from the navbar.
+    click_key(&mut rt, "settings-btn");
+    rt.frame(0.016);
+    assert!(rt.state.settings_open);
+    assert!(rt.find("settings-panel").is_some());
+    assert!(rt.find("settings-grpc-url-field").is_some());
+    assert!(rt.find("settings-grpc-port-field").is_some());
+    assert!(rt.find("settings-http-url-field").is_some());
+    assert!(rt.find("settings-http-port-field").is_some());
+    assert!(rt.find("settings-grpc-status").is_some());
+    assert!(rt.find("settings-http-status").is_some());
+    assert!(rt.find("settings-start-btn").is_some());
+    assert!(rt.find("settings-stop-btn").is_some());
+    assert!(!rt.state.server_running());
+
+    // Edit gRPC URL/port and HTTP URL/port through the real text inputs.
+    rt.state.grpc_url_edit = rune::TextEdit::new("");
+    rt.state.grpc_port_edit = rune::TextEdit::new("");
+    rt.state.http_url_edit = rune::TextEdit::new("");
+    rt.state.http_port_edit = rune::TextEdit::new("");
+    rt.frame(0.016);
+    for (field, value) in [
+        ("settings-grpc-url-field", "http://127.0.0.1"),
+        ("settings-grpc-port-field", &grpc_port.to_string()),
+        ("settings-http-url-field", "http://127.0.0.1"),
+        ("settings-http-port-field", &http_port.to_string()),
+    ] {
+        click_key(&mut rt, field);
+        for ch in value.chars() {
+            rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::NONE });
+            rt.frame(0.016);
+        }
+    }
+    assert_eq!(rt.state.grpc_url_edit.text, "http://127.0.0.1");
+    assert_eq!(rt.state.grpc_port_edit.text, grpc_port.to_string());
+    assert_eq!(rt.state.http_url_edit.text, "http://127.0.0.1");
+    assert_eq!(rt.state.http_port_edit.text, http_port.to_string());
+
+    // Start servers through the panel button; both ports answer their own protocol.
+    click_key(&mut rt, "settings-start-btn");
+    rt.frame(0.016);
+    assert!(rt.state.grpc_running(), "gRPC server should be running after Start");
+    assert!(rt.state.http_running(), "HTTP server should be running after Start");
+    assert_eq!(rt.state.grpc_port, grpc_port);
+    assert_eq!(rt.state.http_port, http_port);
+    assert!(rt.state.ingest_error.is_none());
+    assert_eq!(rt.state.grpc_endpoint(), format!("http://127.0.0.1:{grpc_port}"));
+    assert_eq!(rt.state.http_endpoint(), format!("http://127.0.0.1:{http_port}"));
+    let raw = raw_tcp(http_port, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!(parse_http1(&raw).0, 200);
+    let raw = raw_tcp(grpc_port, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!(parse_http1(&raw).0, 200);
+
+    // Stop servers through the panel button and confirm both ports are released.
+    click_key(&mut rt, "settings-stop-btn");
+    rt.frame(0.016);
+    assert!(!rt.state.server_running(), "servers should be stopped after Stop");
+    assert!(TcpStream::connect(("127.0.0.1", grpc_port)).is_err(), "gRPC port should be released");
+    assert!(TcpStream::connect(("127.0.0.1", http_port)).is_err(), "HTTP port should be released");
+
+    // Same port for both protocols is rejected, and invalid port shows an error.
+    rt.state.http_port_edit = rune::TextEdit::new(grpc_port.to_string());
+    rt.frame(0.016);
+    click_key(&mut rt, "settings-start-btn");
+    rt.frame(0.016);
+    assert!(!rt.state.server_running());
+    assert!(rt.state.settings_error.is_some());
+    assert!(rt.find("settings-error").is_some());
+
+    rt.state.http_port_edit = rune::TextEdit::new(http_port.to_string());
+    rt.state.grpc_port_edit = rune::TextEdit::new("not-a-port");
+    rt.frame(0.016);
+    click_key(&mut rt, "settings-start-btn");
+    rt.frame(0.016);
+    assert!(!rt.state.server_running());
+    assert!(rt.state.settings_error.is_some());
+
+    rt.state.grpc_port_edit = rune::TextEdit::new(grpc_port.to_string());
+    rt.frame(0.016);
+    click_key(&mut rt, "settings-start-btn");
+    rt.frame(0.016);
+    assert!(rt.state.grpc_running() && rt.state.http_running());
+
+    // Escape closes the settings panel without leaving the main screen.
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+    rt.frame(0.016);
+    assert!(!rt.state.settings_open);
+    assert!(rt.find("settings-panel").is_none());
+    assert_eq!(rt.state.screen, AppScreen::List);
+
+    // Reopen and close with the backdrop click; finally clean up servers.
+    click_key(&mut rt, "settings-btn");
+    rt.frame(0.016);
+    assert!(rt.state.settings_open);
+    rt.pointer_down(400.0, 500.0);
+    rt.pointer_up(400.0, 500.0);
+    rt.frame(0.016);
+    assert!(!rt.state.settings_open);
+    rt.state.stop_servers();
+    assert!(!rt.state.server_running());
+}
+
+#[test]
+fn service_maps_zoom_with_trackpad_pinch() {
+    let mut rt = make_ui_rt(make_test_spans());
+    rt.frame(0.0);
+
+    // Main-screen service map: pinch out zooms in, pinch in zooms out.
+    let r = rect_of(&rt, "main-map-map-canvas");
+    let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    let z0 = rt.state.map_zoom;
+    rt.magnify_event(MagnifyEvent::new(0.25).at(cx, cy));
+    rt.frame(0.016);
+    assert!(rt.state.map_zoom > z0, "pinch out should zoom in ({} -> {})", z0, rt.state.map_zoom);
+    assert!(!rt.state.list_map_auto_fit);
+    let z1 = rt.state.map_zoom;
+    rt.magnify_event(MagnifyEvent::new(-0.2).at(cx, cy));
+    rt.frame(0.016);
+    assert!(rt.state.map_zoom < z1, "pinch in should zoom out ({} -> {})", z1, rt.state.map_zoom);
+
+    // Trace detail map canvas supports pinch too.
+    click_key(&mut rt, "trace-card-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    assert_eq!(rt.state.screen, AppScreen::Trace);
+    let r = rect_of(&rt, "trace-map-map-canvas");
+    let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    let z0 = rt.state.map_zoom;
+    rt.magnify_event(MagnifyEvent::new(0.3).at(cx, cy));
+    rt.frame(0.016);
+    assert!(rt.state.map_zoom > z0, "trace map pinch out should zoom in");
+    assert!(rt.find("trace-map-card").is_some());
+    assert!(rt.find("wf-col").is_some());
+
+    // Reset from the zoom controls restores the auto-fit scale.
+    click_key(&mut rt, "trace-z-reset");
+    assert!(rt.state.map_zoom > 0.0);
 }
