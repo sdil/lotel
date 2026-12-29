@@ -217,7 +217,7 @@ fn draw_top_header(s: &AppState, p: Pal, traces_count: usize) -> El {
         .gap(10.0)
         .items_center()
         .fill(p.card)
-        .child(text("Local OTel Viewer").font(f_title()).color(p.text))
+        .child(text("Local lotel").font(f_title()).color(p.text))
         .child(text(port_txt).font(f_small()).color(p.muted).ml(4.0))
         .child(text(info).font(f_small()).color(p.muted));
 

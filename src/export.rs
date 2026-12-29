@@ -138,7 +138,7 @@ fn parse_events(v: Option<&Value>, default_time: u64) -> Vec<SpanEvent> {
         .collect()
 }
 
-/// Parses a saved OTel Viewer trace JSON file (or `/api/traces` JSON output).
+/// Parses a saved lotel trace JSON file (or `/api/traces` JSON output).
 pub fn decode_trace_json(bytes: &[u8]) -> Result<Vec<Span>, String> {
     let root: Value = serde_json::from_slice(bytes).map_err(|e| format!("Invalid JSON: {e}"))?;
     let mut items: Vec<&Value> = Vec::new();
@@ -342,7 +342,7 @@ const HTML_TEMPLATE: &str = r##"<!doctype html>
 <div class="wrap">
   <header>
     <div>
-      <div class="brand">OTel Viewer · shared trace</div>
+      <div class="brand">lotel · shared trace</div>
       <h1 id="title">__TITLE__</h1>
       <div class="trace-id mono" id="trace-id">__TRACE_ID__</div>
     </div>

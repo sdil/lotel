@@ -951,7 +951,7 @@ fn make_ui_rt(spans: Vec<Span>) -> Runtime<AppState> {
         setup: None,
         poll: None,
         on_key: Some(ui::on_key),
-        ..AppSpec::without_init("OTel Viewer Test", (1440.0, 920.0), ui::view)
+        ..AppSpec::without_init("lotel Test", (1440.0, 920.0), ui::view)
     };
     App::new(spec)
         .with_state(state)
@@ -1509,7 +1509,7 @@ fn temp_test_file(stem: &str, ext: &str) -> std::path::PathBuf {
         .unwrap()
         .as_nanos();
     std::env::temp_dir().join(format!(
-        "otel-viewer-{stem}-{}-{nanos}.{ext}",
+        "lotel-{stem}-{}-{nanos}.{ext}",
         std::process::id()
     ))
 }

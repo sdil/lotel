@@ -1,4 +1,4 @@
 /target
-/otel_viewer
+/lotel
 *.app
 .DS_Store

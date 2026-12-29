@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
-APP_DIR="OTelViewer.app"
+APP_DIR="lotel.app"
 BUNDLE_BIN="$APP_DIR/Contents/MacOS"
 
 PROFILE="debug"
@@ -12,15 +12,15 @@ fi
 
 if [[ "$PROFILE" == "release" ]]; then
     cargo build --release
-    BIN="target/release/otel-viewer"
+    BIN="target/release/lotel"
 else
     cargo build
-    BIN="target/debug/otel-viewer"
+    BIN="target/debug/lotel"
 fi
 
 rm -rf "$APP_DIR"
 mkdir -p "$BUNDLE_BIN"
-cp "$BIN" "$BUNDLE_BIN/otel_viewer"
+cp "$BIN" "$BUNDLE_BIN/lotel"
 
 cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -30,15 +30,15 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>OTel Viewer</string>
+    <string>lotel</string>
     <key>CFBundleExecutable</key>
-    <string>otel_viewer</string>
+    <string>lotel</string>
     <key>CFBundleIdentifier</key>
-    <string>com.local.otel-viewer</string>
+    <string>com.local.lotel</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>OTel Viewer</string>
+    <string>lotel</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

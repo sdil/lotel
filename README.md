@@ -1,4 +1,4 @@
-# OTel Viewer (macOS app, Rust + Rune UI)
+# lotel (macOS app, Rust + Rune UI)
 
 Native macOS OpenTelemetry trace viewer written in **Rust** using the [Rune UI](https://github.com/anomalyco/rune) framework (`anomalyco/rune`, Metal backend). Receives OTLP traces over gRPC and HTTP, keeps them in memory, and displays them in a native macOS window.
 
@@ -15,14 +15,14 @@ Or build and launch the macOS `.app` bundle:
 ```sh
 ./build_app.sh            # debug profile (fast rebuilds; deps opt-level 2)
 ./build_app.sh --release  # optimized release build
-open OTelViewer.app
+open lotel.app
 ```
 
 OTLP trace ingest runs two listeners (both bind `0.0.0.0` by default):
 - **OTLP/gRPC** on **port `4317`** — plaintext HTTP/2, protobuf, `identity` or `gzip` message compression. Use `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317` with a `grpc` exporter.
 - **OTLP/HTTP** on **port `4318`** — `POST http://localhost:4318/v1/traces`, protobuf or JSON, optional `Content-Encoding: gzip`, `Content-Length` and chunked bodies, HTTP/1.1 and HTTP/2. Use `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://localhost:4318/v1/traces` (or `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318`) with an `http/protobuf` or `http/json` exporter.
 
-Each listener accepts only its own protocol; helper endpoints (`GET /api/traces`, `/clear`, `/healthz`) are on the HTTP port, and `/healthz` also responds on the gRPC port. Initial ports default to `4317` and `4318`; override with `OTEL_VIEWER_OTLP_PORT` / `OTEL_VIEWER_OTLP_GRPC_PORT` and `OTEL_VIEWER_OTLP_HTTP_PORT`, or change both ingest URLs/ports and start/stop the servers at runtime from the **Settings** panel.
+Each listener accepts only its own protocol; helper endpoints (`GET /api/traces`, `/clear`, `/healthz`) are on the HTTP port, and `/healthz` also responds on the gRPC port. Initial ports default to `4317` and `4318`; override with `LOTEL_OTLP_PORT` / `LOTEL_OTLP_GRPC_PORT` and `LOTEL_OTLP_HTTP_PORT`, or change both ingest URLs/ports and start/stop the servers at runtime from the **Settings** panel.
 
 Docker containers can use `http://host.docker.internal:4317` (gRPC) or `http://host.docker.internal:4318` (HTTP).
 

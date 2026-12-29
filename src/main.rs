@@ -31,12 +31,12 @@ fn main() {
     #[cfg(target_os = "macos")]
     rune::prewarm_gpu();
 
-    let grpc_port: u16 = std::env::var("OTEL_VIEWER_OTLP_GRPC_PORT")
-        .or_else(|_| std::env::var("OTEL_VIEWER_OTLP_PORT"))
+    let grpc_port: u16 = std::env::var("LOTEL_OTLP_GRPC_PORT")
+        .or_else(|_| std::env::var("LOTEL_OTLP_PORT"))
         .ok()
         .and_then(|v| v.trim().parse::<u16>().ok())
         .unwrap_or(4317);
-    let http_port: u16 = std::env::var("OTEL_VIEWER_OTLP_HTTP_PORT")
+    let http_port: u16 = std::env::var("LOTEL_OTLP_HTTP_PORT")
         .ok()
         .and_then(|v| v.trim().parse::<u16>().ok())
         .unwrap_or(4318);
@@ -55,7 +55,7 @@ fn main() {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(ui::on_key),
-        ..AppSpec::without_init("OTel Viewer", (1440.0, 920.0), ui::view)
+        ..AppSpec::without_init("lotel", (1440.0, 920.0), ui::view)
     };
 
     spec.with_state(state)
